@@ -1,0 +1,162 @@
+# =============================================================================
+# Hermes Agent — Docker Compose deployment
+# =============================================================================
+#   make init      # creates .env from .env.example and generates secrets
+#   make up        # builds and starts
+#
+# All values come from .env — never edit them here.
+# Docs: https://hermesagent.com/docs/user-guide/docker
+# =============================================================================
+
+services:
+  hermes:
+    # Built locally from the official base image. `image:` names the result so
+    # `make push` can publish it and `image:` alone still runs if the registry
+    # copy is what you deployed.
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        HERMES_VERSION: ${HERMES_VERSION}
+    image: ${HERMES_IMAGE:-hermes-agent}:${HERMES_VERSION:-v1.0.2}
+
+    container_name: ${COMPOSE_PROJECT_NAME:-hermes}
+
+    # (1) Restart policy. `unless-stopped` survives host reboots but respects a
+    # deliberate `make down`. Tune the backoff through Docker's own flags if a
+    # crash loop is expected during initial configuration.
+    restart: unless-stopped
+
+    # The official entrypoint (docker/entrypoint-dispatch.sh) execs s6-overlay's
+    # /init as PID 1. CMD selects the gateway; the supervised process is started
+    # by s6 and the CMD process itself is just a heartbeat.
+    # DO NOT add `entrypoint:` or `user:` here — see the Dockerfile notes.
+    command: ["gateway", "run"]
+
+    # (2) Single state directory. Everything Hermes persists lives here:
+    # config.yaml, .env, SOUL.md, sessions/ (state.db), memories/, skills/,
+    # cron/, logs/, profiles/. Back up this one directory and you have it all.
+    # NEVER point two gateway containers at the same directory.
+    volumes:
+      - ${HERMES_DATA_DIR:-./data}:/opt/data
+
+    # (3) Ports bound to loopback by default. Opening them on an
+    # internet-facing host is a security risk: the API server grants full
+    # toolset access, terminal commands included.
+    # 8642 = OpenAI-compatible API server + /health
+    # 9120 = Webapp (requires auth when published)
+    # Reach them from your laptop with an SSH tunnel:
+    #   ssh -N -L 9120:127.0.0.1:9120 -L 8642:127.0.0.1:8642 user@vps
+    ports:
+      - "${HERMES_BIND_ADDR:-127.0.0.1}:${API_SERVER_PORT:-8642}:${API_SERVER_PORT:-8642}"
+      - "${HERMES_BIND_ADDR:-127.0.0.1}:${WEBAPP_PORT:-9120}:${WEBAPP_PORT:-9120}"
+
+    env_file:
+      - .env
+
+    # Passed explicitly (rather than relying on env_file alone) so Compose
+    # validates them at parse time. The API key reaches the container only as an
+    # environment variable — never written to config.yaml or any other file.
+    environment:
+      HERMES_UID: ${HERMES_UID:-10000}
+      HERMES_GID: ${HERMES_GID:-10000}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL}
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      HERMES_MODEL: ${HERMES_MODEL}
+      HERMES_PROVIDER: ${HERMES_PROVIDER:-custom}
+      HERMES_FORCE_RENDER_CONFIG: ${HERMES_FORCE_RENDER_CONFIG:-}
+      API_SERVER_ENABLED: ${API_SERVER_ENABLED:-true}
+      API_SERVER_HOST: ${API_SERVER_HOST:-0.0.0.0}
+      API_SERVER_PORT: ${API_SERVER_PORT:-8642}
+      API_SERVER_KEY: ${API_SERVER_KEY}
+      API_SERVER_MODEL_NAME: ${API_SERVER_MODEL_NAME:-hermes-agent}
+      WEBAPP_ENABLED: ${WEBAPP_ENABLED:-true}
+      WEBAPP_PORT: ${WEBAPP_PORT:-9120}
+      WEBAPP_PUBLIC_URL: ${WEBAPP_PUBLIC_URL:-http://localhost:9120}
+      HERMES_DASHBOARD_BASIC_AUTH_USERNAME: ${HERMES_DASHBOARD_BASIC_AUTH_USERNAME}
+      HERMES_DASHBOARD_BASIC_AUTH_PASSWORD: ${HERMES_DASHBOARD_BASIC_AUTH_PASSWORD}
+      HERMES_DASHBOARD_BASIC_AUTH_SECRET: ${HERMES_DASHBOARD_BASIC_AUTH_SECRET}
+      HERMES_TIMEZONE: ${HERMES_TIMEZONE:-UTC}
+      HERMES_DB_JOURNAL_MODE: ${HERMES_DB_JOURNAL_MODE:-wal}
+      HERMES_MODEL_CONTEXT_LENGTH: ${HERMES_MODEL_CONTEXT_LENGTH:-131072}
+
+    # (4) Chromium (browser tools) needs a real /dev/shm; the 64 MB default
+    # makes it crash under load.
+    shm_size: ${HERMES_SHM_SIZE:-1gb}
+
+    # (5) Resource limits. Official guidance: 1 GB / 1 core minimum,
+    # 2-4 GB / 2 cores recommended; browser tools want >= 2 GB.
+    deploy:
+      resources:
+        limits:
+          memory: ${HERMES_MEM_LIMIT:-4g}
+          cpus: "${HERMES_CPU_LIMIT:-2.0}"
+        reservations:
+          memory: ${HERMES_MEM_RESERVATION:-1g}
+
+    # Tool subprocesses (git, node, apt) are fd-hungry; the default nofile is
+    # low for long gateway sessions.
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    # (6) Healthcheck. GET /health is a cheap liveness probe on the API server
+    # port, returns {"status": "ok"} and needs no auth (unlike /health/detailed).
+    # CMD-SHELL with a fallback chain is used because curl is NOT in the image,
+    # while python3 is (the agent is a Python app). Tries the venv interpreter
+    # first, then whatever `python3` resolves to.
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          P=/opt/hermes/.venv/bin/python; [ -x "$$P" ] || P=python3;
+          "$$P" -c "import os,sys,urllib.request;
+          p=os.environ.get('API_SERVER_PORT','8642');
+          sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:'+p+'/health',timeout=5).status==200 else 1)"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      # First boot runs migrations, syncs skills and can install SDKs; give it
+      # room before failures start counting.
+      start_period: 120s
+
+    # The gateway is a long-lived process; it needs time to drain sessions.
+    stop_grace_period: 30s
+
+    # (7) Security. Do not add `privileged: true` and do not mount the Docker
+    # socket: either one is equivalent to handing over the host.
+    #
+    # `security_opt: [no-new-privileges:true]` is deliberately NOT set here. It
+    # makes the kernel ignore setuid bits, which breaks `sudo` inside the
+    # container — and the official image documents SUDO_PASSWORD precisely so
+    # the agent can install packages. Add it yourself if you do not use that:
+    #
+    #   security_opt:
+    #     - no-new-privileges:true
+
+# =============================================================================
+# Docker Desktop (macOS/Windows) users
+# -----------------------------------------------------------------------------
+# A bind mount to ${HERMES_DATA_DIR} crosses virtiofs/9p, where SQLite WAL can
+# silently corrupt state.db. Either keep HERMES_DB_JOURNAL_MODE=delete in .env,
+# or switch to the named volume below:
+#
+#   1. In .env:   COMPOSE_PROFILES=volume   HERMES_DB_JOURNAL_MODE=delete
+#   2. In compose, replace the volumes: entry of the service with:
+#        - hermes-data:/opt/data
+#
+# Named volumes live inside the Linux VM and do not hit the WAL problem.
+#
+# The volume below is declared but not attached by default; it exists so the
+# switch above is a one-line change to the service.
+# =============================================================================
+volumes:
+  hermes-data:
+    name: ${COMPOSE_PROJECT_NAME:-hermes}-data

@@ -1,0 +1,35 @@
+# -----------------------------------------------------------------------------
+# The .env file must NEVER be baked into the image.
+# It holds OPENAI_API_KEY, API_SERVER_KEY and the webapp password.
+# -----------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+
+# Runtime state / secrets that live next to the compose file
+data/
+backups/
+dist/
+
+# Local tooling & VCS noise
+.git/
+.gitignore
+.github/
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+
+# Docs and dev-only files that the build does not need
+README.md
+LICENSE
+Makefile
+docker-compose.yml
+docker-compose.*.yml
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp

@@ -1,0 +1,18 @@
+# Secrets — never commit
+.env
+.env.local
+data/
+!data/.gitkeep
+
+# Backups produced by update.sh
+backups/
+
+# Image tarballs produced by make save
+dist/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

@@ -1,0 +1,462 @@
+# Hermes Agent — Docker deployment
+
+A ready-to-deploy Docker/Compose project for **[Hermes Agent](https://hermesagent.com)** by
+[Nous Research](https://nousresearch.com), built on the **official image**
+`nousresearch/hermes-agent`. Nothing about Hermes is reimplemented here: the
+project adds a version-controlled base image, a configuration template that is
+rendered on first boot, and the operational scripts to run it on a VPS and
+upgrade it safely.
+
+```
+jarvis/hermes-docker/
+├── Dockerfile                     FROM nousresearch/hermes-agent:${HERMES_VERSION}
+├── docker-compose.yml             service, healthcheck, limits, loopback ports
+├── .env.example                   every setting, documented
+├── Makefile                       init / build / up / logs / shell / update / push
+├── config/config.yaml.template    rendered to /opt/data/config.yaml on first boot
+├── scripts/
+│   ├── 00-render-config           s6 boot hook (runs before 01-hermes-setup)
+│   └── load-image.sh              deploy a `docker save` tarball, no registry
+├── update.sh                      pull → stop → backup → rebuild → up → health
+└── versions.sh                    list release tags from Docker Hub
+```
+
+---
+
+## Quick start
+
+```bash
+make init          # creates .env, ./data, ./backups and generates the secrets
+$EDITOR .env       # set OPENAI_BASE_URL, OPENAI_API_KEY, HERMES_MODEL
+make check         # validates .env and docker-compose.yml
+make up            # builds and starts
+make logs          # follow the startup
+```
+
+Then:
+
+| What | Where |
+|---|---|
+| OpenAI-compatible API + health | http://127.0.0.1:8642 |
+| Webapp (browser UI) | http://127.0.0.1:9120 |
+
+Both ports bind to `127.0.0.1` on the host, so from your laptop open a tunnel:
+
+```bash
+ssh -N -L 9120:127.0.0.1:9120 -L 8642:127.0.0.1:8642 user@your-vps
+# then open http://localhost:9120
+```
+
+`make init` prints the generated Webapp password once — save it. Check the API:
+
+```bash
+curl http://127.0.0.1:8642/health                      # {"status": "ok", ...}
+curl -H "Authorization: Bearer $API_SERVER_KEY" \
+     http://127.0.0.1:8642/v1/models
+```
+
+### The minimum you must edit
+
+```ini
+OPENAI_BASE_URL=http://host.docker.internal:4000/v1   # your endpoint, with /v1
+OPENAI_API_KEY=sk-...                                 # key for that endpoint
+HERMES_MODEL=claude-opus                              # model name it expects
+```
+
+---
+
+## How the configuration is applied
+
+Everything lives in **one** host directory (`./data`, bind-mounted to
+`/opt/data` — the single state directory):
+
+```
+data/
+├── config.yaml     all Hermes configuration
+├── .env            API keys and secrets (written by the official setup)
+├── SOUL.md         agent identity
+├── sessions/       conversation history (state.db, SQLite)
+├── memories/  skills/  cron/  hooks/  logs/  profiles/
+```
+
+The image runs on s6-overlay. `/etc/cont-init.d/` scripts execute in
+alphabetical order, so the project's hook is numbered to run **first**:
+
+```
+00-render-config        ← this project: renders config.yaml from the template
+01-hermes-setup         ← official: UID remap, ownership, seeding, migrations
+02-reconcile-profiles   ← official: gateway s6 slots
+```
+
+`00-render-config` substitutes `@@VARIABLE@@` placeholders with values from the
+container environment (from your `.env` via Compose). Its rules:
+
+| Situation | Behaviour |
+|---|---|
+| `config.yaml` missing | rendered from `config/config.yaml.template` |
+| `config.yaml` present | **left completely untouched** — your edits are safe |
+| `HERMES_FORCE_RENDER_CONFIG=1` | re-rendered, with a timestamped backup first |
+
+Placeholders that resolve to an empty value have their whole line dropped, so
+optional keys such as `public_url` disappear cleanly instead of becoming `""`.
+The script never aborts the boot: it warns and lets the official setup continue.
+
+### The API key is never written to disk
+
+The template writes the *name* of the variable, not its value:
+
+```yaml
+model:
+  default: "claude-opus"
+  provider: custom
+  base_url: "http://host.docker.internal:4000/v1"
+  key_env: OPENAI_API_KEY      # the secret stays in the environment
+```
+
+`OPENAI_API_KEY` reaches the container only as an environment variable. It is
+not in `config.yaml`, not in the image (`.dockerignore` excludes `.env`), and
+not in any rendered file.
+
+### Why `base_url` is written literally
+
+`OPENAI_BASE_URL` is honoured **only** by the `openai-api` provider; for any
+other provider the endpoint must come from `model.base_url`. Since this project
+targets arbitrary OpenAI-compatible servers (LiteLLM, vLLM, Ollama, …), the URL
+is written explicitly into `config.yaml` and `HERMES_PROVIDER` defaults to
+`custom`. See [Assumptions](#assumptions-and-verification) below.
+
+### To re-render on purpose
+
+```bash
+sed -i 's/^HERMES_FORCE_RENDER_CONFIG=.*/HERMES_FORCE_RENDER_CONFIG=1/' .env
+make up                      # or: make render
+sed -i 's/^HERMES_FORCE_RENDER_CONFIG=.*/HERMES_FORCE_RENDER_CONFIG=/' .env
+```
+
+Afterwards a `config.yaml.bak.<UTC timestamp>` sits next to the file (Hermes
+itself moves it into `data/backups/config/` on the next boot).
+
+---
+
+## Upgrading
+
+The base image is pinned by `HERMES_VERSION` in `.env` — a full release tag, not
+`latest`:
+
+```bash
+make versions              # list available releases, newest first
+make update                # update to the pinned version
+./update.sh --to v1.0.3    # bump .env and update in one go
+```
+
+`update.sh` runs a fixed sequence, in this order for a reason:
+
+1. `docker pull` the official base image for the pinned tag
+2. stop the gateway — never touch data while it runs
+3. back up `./data` to `backups/` (keeps the 5 newest); aborts if it fails
+4. rebuild `FROM` the freshly pulled base
+5. start
+6. poll `/health` and report
+
+If anything fails after step 2, an exit trap brings the **previous** version back
+up automatically, so an upgrade never leaves the agent down.
+
+Rolling back is the same command with an older tag — the data directory is
+untouched (a new release may migrate `config.yaml`; Hermes keeps its own
+timestamped backups under `data/backups/config/`).
+
+To pin exactly, use a digest:
+
+```dockerfile
+FROM nousresearch/hermes-agent@sha256:<digest>
+```
+
+---
+
+## Deploying the image
+
+### Option A — build on the VPS (simplest)
+
+```bash
+git clone <your-repo> && cd hermes-docker
+make init && $EDITOR .env
+make up
+```
+
+### Option B — push a multi-arch image to a registry
+
+Build once on your machine, pull everywhere; works for amd64 and arm64.
+
+```bash
+# .env
+REGISTRY_NAMESPACE=youruser        # Docker Hub
+# REGISTRY=ghcr.io/youruser        # or GHCR
+
+docker login
+make push                          # linux/amd64,linux/arm64 → :v1.0.2 and :latest
+```
+
+Then on the VPS, set `HERMES_IMAGE=youruser/hermes-agent` in `.env` and:
+
+```bash
+docker compose pull && docker compose up -d
+```
+
+### Option C — `docker save` / `docker load` with scp (no registry)
+
+For a VPS that cannot pull from a registry:
+
+```bash
+make save                                        # dist/hermes-agent-v1.0.2.tar.gz
+scp dist/hermes-agent-v1.0.2.tar.gz user@vps:/tmp/
+ssh user@vps 'cd hermes-docker && make load FILE=/tmp/hermes-agent-v1.0.2.tar.gz'
+ssh user@vps 'cd hermes-docker && docker compose up -d'
+```
+
+`make save` compresses with `gzip -1`: the layer is already compressed, so a
+higher level costs a lot of CPU for little gain.
+
+In all three options the `.env` file is excluded from the image by
+`.dockerignore` — it is never baked in.
+
+---
+
+## VPS deployment
+
+```bash
+# 1. Install Docker (Debian/Ubuntu)
+curl -fsSL https://get.docker.com | sh
+sudo usermod -aG docker "$USER" && newgrp docker
+
+# 2. Get the project onto the machine
+git clone <your-repo> /opt/hermes-docker && cd /opt/hermes-docker
+make init
+
+# 3. Point the data directory at persistent storage
+#    HERMES_DATA_DIR=/srv/hermes-data
+
+# 4. Configure and start
+$EDITOR .env
+make check && make up
+```
+
+**Size**: 1 GB RAM / 1 core is the minimum, 2–4 GB / 2 cores recommended;
+browser tools want at least 2 GB and `shm_size: 1gb` (already set). Disk: 500 MB
+minimum, 2 GB+ comfortable.
+
+The default `HERMES_DATA_DIR=./data` keeps state with the project. On a
+dedicated data volume, set an absolute path and make sure it is owned by
+`HERMES_UID`/`HERMES_GID`:
+
+```bash
+sudo mkdir -p /srv/hermes-data
+sudo chown -R 10000:10000 /srv/hermes-data
+stat -c '%u:%g' /srv/hermes-data     # must match HERMES_UID:HERMES_GID
+```
+
+### Reaching the Webapp safely
+
+Keep the loopback binding and use SSH port-forwarding (see
+[Quick start](#quick-start)). If you need a public hostname, put a reverse proxy
+or tunnel in front and set `WEBAPP_PUBLIC_URL` to that HTTPS URL — it is what the
+sign-in redirect is validated against:
+
+```ini
+WEBAPP_PUBLIC_URL=https://hermes.example.com
+```
+
+A Cloudflare Tunnel Compose sketch lives in the
+[official docs](https://hermesagent.com/docs/user-guide/docker).
+
+### Backups
+
+`make backup` snapshots `./data` to `backups/`. That one directory is the entire
+state — sessions, memories, skills, configuration — so a plain restore is enough:
+
+```bash
+tar -xzf backups/hermes-data-20261211T120000Z.tar.gz -C ./data
+```
+
+---
+
+## Security notes
+
+The defaults are chosen to be safe on an internet-facing host. Read these before
+changing them.
+
+- **Ports are bound to `127.0.0.1`.** `HERMES_BIND_ADDR` is the one switch that
+  changes this. The API server gives full access to the agent's toolset,
+  **including terminal commands**, so exposing it is equivalent to handing over
+  a shell on the host.
+- **Auth is mandatory when published.** A non-loopback bind fails closed without
+  an auth provider. `API_SERVER_KEY` (≥ 8 chars, 32 bytes recommended) gates
+  every deployment, loopback included. The Webapp uses
+  `HERMES_DASHBOARD_BASIC_AUTH_USERNAME` / `_PASSWORD` / `_SECRET`; without them
+  it refuses to serve. `make init` generates all of them.
+- **Never run two gateway containers against the same `HERMES_DATA_DIR`.** The
+  session and memory stores are not concurrency-safe. For a second agent, create
+  a profile inside the one container instead, or use a separate data directory.
+- **No Docker socket, no `privileged`.** Mounting `/var/run/docker.sock` grants
+  host root through the daemon. If you add it, understand that first.
+- **Secrets**: `.env` is gitignored and excluded from the image. Keep it mode
+  `600` and the data directory `700` (`make init` does this).
+- **Terminal escapes gracefully**: the entrypoint runs as root for s6, then
+  drops to the `hermes` user (UID 10000, remapped from `HERMES_UID`/`PUID`) for
+  every supervised service. The Dockerfile never overrides `ENTRYPOINT` or
+  `USER` — doing so disables the supervisor and the zombie reaper.
+- **Keep the installed version current.** Older releases had dashboard exposure
+  issues; the deprecated dashboard (`HERMES_DASHBOARD=1`, port 9119) is not
+  configured here at all — use the Webapp.
+
+---
+
+## Operations reference
+
+```bash
+make help          # all targets
+make check         # validate .env + compose
+make up / down     # start / stop
+make logs          # follow logs
+make ps            # status, including health
+make health        # query /health from inside the container
+make shell         # shell as the hermes user
+make shell-root    # shell as root (debugging)
+make setup         # interactive wizard (stops the gateway first)
+make backup        # snapshot ./data
+make versions      # available release tags
+make update        # pull + rebuild + restart
+make render        # re-render config.yaml (keeps a backup)
+make clean         # remove containers + images (data kept)
+make distclean     # DESTRUCTIVE: also removes data and backups
+```
+
+Logs live in two places: `docker logs` (the gateway tees there) and
+`data/logs/` (`agent.log`, `errors.log`, `container-boot.log`,
+`gateways/<profile>/current`).
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| Container exits immediately | Check `make logs`. Almost always a missing/empty `HERMES_MODEL` or `OPENAI_BASE_URL`, or a port already in use. |
+| `unhealthy` but the container is up | The API server did not start — usually `API_SERVER_ENABLED=false` or a missing `API_SERVER_KEY`. |
+| `Permission denied` on `./data` | `HERMES_UID`/`HERMES_GID` do not match the directory owner: `stat -c '%u:%g' ./data`. |
+| Webapp serves a sign-in page for every route | Expected: that **is** the auth gate working. Set the password in `.env`. |
+| Zombie processes | An overridden `entrypoint` removed the reaper. Don't override it. |
+| Browser tools crash | `shm_size` too small; keep `1gb`, and give the container ≥ 2 GB. |
+| Config changes ignored | `config.yaml` already exists — that is by design. Use `make render`. |
+| Stuck gateway | `docker compose restart`. |
+
+### Docker Desktop (macOS/Windows)
+
+A bind mount crosses **virtiofs/9p**, where SQLite's WAL mode can silently
+corrupt `state.db`. The project ships the workaround:
+
+1. Set `HERMES_DB_JOURNAL_MODE=delete` in `.env` (keeps the bind mount), **or**
+2. Switch to a named volume, which lives inside the Linux VM:
+   set `hermes-data:/opt/data` as the service's only volume in
+   `docker-compose.yml` (the volume is already declared at the bottom).
+
+An existing WAL database is never converted live. To convert offline:
+
+```bash
+docker compose exec hermes python3 -c \
+  "import sqlite3; print(sqlite3.connect('/opt/data/state.db').execute('PRAGMA journal_mode=DELETE').fetchone()[0])"
+```
+
+Then set `HERMES_DB_JOURNAL_MODE=delete` and recreate the container.
+
+---
+
+## Assumptions and verification
+
+What was verified against the official documentation and the live image, and
+what was not.
+
+**Verified in this environment** (docker 29.9.2, image `v1.0.2`):
+
+- The image builds from `nousresearch/hermes-agent:${HERMES_VERSION}`.
+- `00-render-config` runs **before** `01-hermes-setup`, confirmed from the boot
+  log (`cont-init: info: running /etc/cont-init.d/00-render-config` precedes
+  `01-hermes-setup`).
+- Rendering is idempotent; a hand-written `config.yaml` is left untouched and
+  survives the official setup, which appends its own keys below ours.
+- `HERMES_FORCE_RENDER_CONFIG=1` re-renders and keeps a timestamped backup.
+- `GET /health` returns `{"status": "ok", "platform": "hermes-agent", ...}`
+  without auth; the healthcheck exits 0; `/v1/models` returns **401** without
+  the bearer key and 200 with it.
+- The gateway runs as the `hermes` user; the Webapp reports
+  `auth_required: true` and serves the sign-in page (data routes return 401).
+- The API key never appears in `/opt/data`.
+- Values containing `&`, `\`, `|` and `"` render byte-exact (the template is
+  parsed with `awk` + `ENVIRON`, not `sed`/`envsubst`, so replacement text is
+  never interpreted).
+- `docker compose config` accepts the file; both ports resolve to
+  `127.0.0.1`, `shm_size` to 1 GB and the limits to 4 GB / 2 CPUs.
+- `versions.sh` lists real tags (18 releases found, newest `v1.0.2`), each
+  publishing `amd64` **and** `arm64`.
+
+**Assumptions, with a fallback for each:**
+
+1. **`OPENAI_API_KEY` as the credential for a custom endpoint.** The
+   configuration docs say a custom/OpenAI-compatible provider uses whatever name
+   you give via `key_env`, and the environment-variable reference describes
+   `OPENAI_API_KEY` as the key for a custom OpenAI-compatible endpoint when
+   `OPENAI_BASE_URL` is set — scoped to that URL's exact origin. The docs do not
+   state that `key_env: OPENAI_API_KEY` is honoured for `provider: custom`
+   without `OPENAI_BASE_URL`, so this is inferred, **not confirmed by a live
+   call to a real endpoint**.
+   *Fallback*: if authentication fails, use a name unique to your endpoint —
+   ```
+   .env:   HERMES_CUSTOM_API_KEY=sk-...
+   template:   key_env: HERMES_CUSTOM_API_KEY
+   ```
+   or set `HERMES_PROVIDER=openai-api`, the one provider that officially honours
+   `OPENAI_BASE_URL` directly. Check with `make logs` (a 401 on the first
+   request makes this obvious).
+
+2. **`context_length: 131072` as the default.** Hermes resolves the context
+   window from the endpoint's `/v1/models`, then falls back to family patterns.
+   If your endpoint does not advertise one (Ollama with a custom `num_ctx`, a
+   capped proxy), set `HERMES_MODEL_CONTEXT_LENGTH` to the real value — an
+   over-large value can cause truncated requests rather than an error.
+
+3. **Webapp auth variables kept their `HERMES_DASHBOARD_*` prefix.** The
+   environment-variable reference documents basic auth under
+   `HERMES_DASHBOARD_BASIC_AUTH_*` and notes the Webapp reads
+   `webapp.public_url` rather than `HERMES_DASHBOARD_PUBLIC_URL`. The prefix
+   looks vestigial but is current; the Webapp accepted it and reported
+   `auth_providers: ["basic"]`. If it ever stops working, use
+   `docker exec hermes hermes webapp password --username admin --password-stdin`.
+
+4. **`GET /health` needs no auth.** It is documented as a cheap liveness probe
+   separate from the authenticated `/health/detailed`, and was confirmed
+   unauthenticated on `v1.0.2`. If a future release closes it, the healthcheck
+   will report `unhealthy` while the agent still works — replace the
+   `healthcheck.test` in `docker-compose.yml` with a port check, or add the
+   bearer header.
+
+5. **Backup via `tar` on a live-stopped container.** The gateway is stopped
+   before the snapshot, so `state.db` is not being written. Backing up while it
+   runs can capture a torn WAL — `make backup` warns about this in its output.
+
+**Not applicable here:** the Docker Desktop WAL warning describes macOS/Windows;
+this project was exercised on Linux, where the default `wal` is correct.
+
+---
+
+## References
+
+- Docker guide — https://hermesagent.com/docs/user-guide/docker
+- Configuration — https://hermesagent.com/docs/user-guide/configuration
+- Providers & custom endpoints — https://hermesagent.com/docs/integrations/providers
+- API server — https://hermesagent.com/docs/user-guide/features/api-server
+- Environment variables — https://hermesagent.com/docs/reference/environment-variables
+- Security — https://hermesagent.com/docs/user-guide/security
+- Webapp auth — https://hermesagent.com/docs/user-guide/features/webapp-auth
+- Image tags — https://hub.docker.com/r/nousresearch/hermes-agent/tags
+
+> Note: the docs moved from `hermes-agent.nousresearch.com` to
+> `hermesagent.com`; the old URLs redirect.

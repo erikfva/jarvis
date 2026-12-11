@@ -1,0 +1,51 @@
+# =============================================================================
+# Hermes Agent — deployment wrapper image
+# =============================================================================
+# Built on the OFFICIAL image. Nothing is reimplemented here: we only add a
+# boot hook and a config template.
+#
+#   docker build --build-arg HERMES_VERSION=v1.0.2 -t hermes-agent:v1.0.2 .
+#
+# ENTRYPOINT and USER are deliberately NOT set. See the note below.
+# =============================================================================
+
+# Pin an exact release tag. Bumping HERMES_VERSION in .env and rebuilding is the
+# whole upgrade path. Tags: https://hub.docker.com/r/nousresearch/hermes-agent/tags
+ARG HERMES_VERSION=v1.0.2
+FROM nousresearch/hermes-agent:${HERMES_VERSION}
+
+ARG HERMES_VERSION
+
+LABEL org.opencontainers.image.title="hermes-agent-deploy" \
+      org.opencontainers.image.description="Deployment wrapper for Nous Research Hermes Agent (config templating + boot hook)" \
+      org.opencontainers.image.version="${HERMES_VERSION}" \
+      org.opencontainers.image.base.name="docker.io/nousresearch/hermes-agent:${HERMES_VERSION}"
+
+# -----------------------------------------------------------------------------
+# DO NOT add `ENTRYPOINT`, `USER`, or `init: true` (in Compose).
+#
+#   ENTRYPOINT = docker/entrypoint-dispatch.sh -> s6-overlay /init as PID 1.
+#   /init runs as root, runs /etc/cont-init.d/*, then drops privileges to the
+#   `hermes` user (UID 10000) via s6-setuidgid for every supervised service.
+#
+#   Overriding the entrypoint removes the zombie reaper and the supervision
+#   tree; the gateway is refused as root unless HERMES_ALLOW_ROOT_GATEWAY=1.
+#   Extra packages, when needed, go in exactly like this:
+#
+#       USER root
+#       RUN apt-get update && apt-get install -y --no-install-recommends <pkg> \
+#        && rm -rf /var/lib/apt/lists/*
+#
+#   (USER root is already the image default for the build stage.)
+# -----------------------------------------------------------------------------
+
+# Config template read by the boot hook. Kept outside /opt/hermes, which is
+# root-owned and read-only to the runtime user.
+COPY config/config.yaml.template /opt/hermes-templates/config.yaml.template
+
+# Boot hook. cont-init.d runs in lexical order, so 00-* runs BEFORE the official
+# 01-hermes-setup (UID remap, volume ownership, config seeding, migrations).
+COPY scripts/00-render-config /etc/cont-init.d/00-render-config
+
+RUN chmod 0755 /etc/cont-init.d/00-render-config \
+ && chmod 0644 /opt/hermes-templates/config.yaml.template

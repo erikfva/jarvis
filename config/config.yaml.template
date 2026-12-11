@@ -1,0 +1,60 @@
+# =============================================================================
+# Hermes Agent — config.yaml
+# =============================================================================
+# This file is a TEMPLATE. On boot, /etc/cont-init.d/00-render-config renders it
+# to /opt/data/config.yaml (the single state directory) using the environment
+# variables that come from your .env.
+#
+# A placeholder is written as two at-signs, the variable name, two at-signs
+# (for example: the variable HERMES_MODEL appears below as HERMES_MODEL wrapped
+# in at-signs). When the variable is unset or empty, the whole key is dropped
+# from the output, which is how optional settings such as public_url disappear
+# entirely instead of being written as an empty string. Note that this comment
+# avoids writing a literal placeholder, since substitutions apply to every line
+# including comments.
+#
+# The API key is NEVER written into this file. `key_env` names the environment
+# variable that holds it, so the secret stays in the container environment.
+#
+# Once /opt/data/config.yaml exists it belongs to you: the render script leaves
+# it untouched on every later boot. To regenerate it on purpose, boot once with
+# HERMES_FORCE_RENDER_CONFIG=1 (it keeps a timestamped backup) — see README.
+# =============================================================================
+
+# --- Model / OpenAI-compatible endpoint --------------------------------------
+# `provider: custom` is the "any OpenAI-compatible server" path: base_url is
+# read from this file, which is why it is written explicitly instead of relying
+# on OPENAI_BASE_URL (that variable is only honoured by `provider: openai-api`).
+model:
+  default: "@@HERMES_MODEL@@"
+  provider: @@HERMES_PROVIDER@@
+  base_url: "@@OPENAI_BASE_URL@@"
+  key_env: OPENAI_API_KEY
+  context_length: @@HERMES_MODEL_CONTEXT_LENGTH@@
+
+# --- Webapp (browser UI) -----------------------------------------------------
+# host MUST stay 0.0.0.0 inside a container: with 127.0.0.1 the published port
+# cannot reach it. A non-loopback host requires an auth provider, so
+# HERMES_DASHBOARD_BASIC_AUTH_USERNAME/PASSWORD/SECRET must be set in .env —
+# otherwise startup fails closed.
+#
+# The deprecated dashboard (HERMES_DASHBOARD=1, port 9119) is intentionally not
+# configured here. Use the Webapp.
+webapp:
+  enabled: @@WEBAPP_ENABLED@@
+  host: 0.0.0.0
+  port: @@WEBAPP_PORT@@
+  public_url: "@@WEBAPP_PUBLIC_URL@@"
+
+# --- API server (OpenAI-compatible, port 8642) -------------------------------
+# Configured through API_SERVER_* environment variables, which take precedence
+# over config.yaml. Set API_SERVER_ENABLED=true and a non-empty API_SERVER_KEY
+# (>= 8 chars) in .env. The key gates every deployment, loopback included: the
+# server exposes the full toolset, terminal commands included.
+
+# --- SQLite journal mode -----------------------------------------------------
+# Keep `wal` on a real Linux filesystem (VPS, ext4) or a named Docker volume.
+# Use `delete` on Docker Desktop bind mounts (macOS/Windows: virtiofs/9p/drvfs),
+# where WAL can silently corrupt state.db.
+database:
+  journal_mode: @@HERMES_DB_JOURNAL_MODE@@

@@ -1,0 +1,232 @@
+#!/command/with-contenv bash
+# =============================================================================
+# 00-render-config — render /opt/data/config.yaml from the shipped template
+# =============================================================================
+# Installed at /etc/cont-init.d/00-render-config, so s6-overlay runs it BEFORE
+# the official 01-hermes-setup (UID/GID remap, volume ownership fix, config
+# seeding and schema migrations for later releases).
+#
+# `with-contenv` puts the container environment (docker-compose `environment:`
+# plus `env_file:`) into this script's environment, so a template placeholder
+# @@NAME@@ resolves straight from the environment. That is also why no secret
+# ever reaches disk: the template only ever writes the *name* of the variable
+# holding the key (key_env: OPENAI_API_KEY), never its value.
+#
+# Behaviour
+#   /opt/data/config.yaml missing   -> render it
+#   /opt/data/config.yaml present   -> leave it completely untouched
+#   HERMES_FORCE_RENDER_CONFIG=1    -> re-render, keeping a timestamped backup
+#
+# The script is idempotent and never aborts the boot: any problem is reported
+# and the container continues with whatever the official setup would have used.
+# =============================================================================
+
+set -u
+
+TEMPLATE="${HERMES_CONFIG_TEMPLATE:-/opt/hermes-templates/config.yaml.template}"
+TARGET="${HERMES_CONFIG_TARGET:-/opt/data/config.yaml}"
+
+log() { printf '00-render-config: %s\n' "$*"; }
+warn() { printf '00-render-config: %s\n' "$*" >&2; }
+
+is_true() {
+    case "${1:-}" in
+        1 | true | TRUE | True | yes | YES | on | ON) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# --- Locate the data directory ----------------------------------------------
+# HERMES_HOME is the documented data home (/opt/data in the Docker image). Fall
+# back to the target's own directory so an overridden path still works.
+DATA_DIR="$(dirname "$TARGET")"
+if [ -n "${HERMES_HOME:-}" ] && [ -d "${HERMES_HOME}" ]; then
+    DATA_DIR="${HERMES_HOME}"
+fi
+
+if [ ! -d "$DATA_DIR" ]; then
+    warn "data directory ${DATA_DIR} does not exist yet; skipping render."
+    exit 0
+fi
+
+if [ ! -f "$TEMPLATE" ]; then
+    warn "template ${TEMPLATE} not found; skipping render."
+    exit 0
+fi
+
+# --- Decide whether to render ------------------------------------------------
+if [ -f "$TARGET" ]; then
+    if ! is_true "${HERMES_FORCE_RENDER_CONFIG:-}"; then
+        log "${TARGET} already exists — leaving it untouched."
+        log "set HERMES_FORCE_RENDER_CONFIG=1 to re-render (keeps a backup)."
+        exit 0
+    fi
+    BACKUP="${TARGET}.bak.$(date -u +%Y%m%dT%H%M%SZ)"
+    if cp -p "$TARGET" "$BACKUP" 2>/dev/null; then
+        log "forced re-render: existing config backed up to ${BACKUP}"
+    else
+        warn "could not back up ${TARGET}; aborting the forced re-render to avoid data loss."
+        exit 0
+    fi
+fi
+
+# --- Defaults for optional settings -----------------------------------------
+# The template drops any key whose placeholder resolves to empty, so a variable
+# that *has* a sensible default must be filled in here rather than left blank.
+# Compose sets the same defaults with ${VAR:-fallback}; this keeps a bare
+# `docker run` or a hand-started container consistent with it.
+set_default() {
+    local name="$1" fallback="$2" current
+    eval "current=\${${name}:-}"
+    if [ -z "$current" ]; then
+        eval "export ${name}=\"\$fallback\""
+    fi
+}
+set_default HERMES_PROVIDER custom
+set_default HERMES_MODEL_CONTEXT_LENGTH 131072
+set_default WEBAPP_ENABLED true
+set_default WEBAPP_PORT 9120
+set_default HERMES_DB_JOURNAL_MODE wal
+
+# --- Determine the runtime UID ----------------------------------------------
+# The official entrypoint drops to the `hermes` user, whose UID is remapped from
+# HERMES_UID / PUID (default 10000). Mirror that here: this hook runs before
+# 01-hermes-setup, so it must not assume the remap has already happened.
+RUNTIME_UID="${HERMES_UID:-${PUID:-10000}}"
+case "$RUNTIME_UID" in
+    '' | *[!0-9]*) RUNTIME_UID=10000 ;;
+esac
+
+# --- Validate the values the deployment cannot work without ------------------
+missing=0
+for var in HERMES_MODEL OPENAI_BASE_URL; do
+    if [ -z "$(eval "printf '%s' \"\${${var}:-}\"")" ]; then
+        warn "${var} is empty — the rendered config.yaml will be incomplete."
+        warn "set it in .env (see .env.example), then redeploy."
+        missing=1
+    fi
+done
+
+if is_true "${API_SERVER_ENABLED:-false}"; then
+    if [ -z "${API_SERVER_KEY:-}" ]; then
+        warn "API_SERVER_ENABLED is true but API_SERVER_KEY is empty;"
+        warn "the API server refuses to start without a key. Generate one: openssl rand -hex 32"
+        missing=1
+    elif [ "${#API_SERVER_KEY}" -lt 8 ]; then
+        warn "API_SERVER_KEY is shorter than the required minimum of 8 characters."
+        missing=1
+    fi
+fi
+
+if is_true "${WEBAPP_ENABLED:-false}"; then
+    if [ -z "${HERMES_DASHBOARD_BASIC_AUTH_USERNAME:-}" ] ||
+        [ -z "${HERMES_DASHBOARD_BASIC_AUTH_PASSWORD:-}" ]; then
+        warn "the Webapp is enabled but HERMES_DASHBOARD_BASIC_AUTH_USERNAME/PASSWORD are not both set."
+        warn "it binds 0.0.0.0 inside the container, so it fails closed without an auth provider."
+        missing=1
+    fi
+fi
+
+if [ "$missing" -eq 1 ]; then
+    warn "continuing anyway. Fix .env, then re-render with:"
+    warn "  HERMES_FORCE_RENDER_CONFIG=1 docker compose up -d --force-recreate"
+fi
+
+# --- Render ------------------------------------------------------------------
+# awk + ENVIRON is used deliberately. Every other approach (sed, envsubst,
+# awk -v with gsub) interprets metacharacters in the *replacement* text: `&`,
+# `\1` and the sed delimiter would corrupt a base_url or model name. Here the
+# template is split on the literal token "@@" with index()/substr(), so the
+# substituted value is copied through byte for byte.
+TMP="$(mktemp "${TARGET}.tmp.XXXXXX")" || {
+    warn "mktemp failed; skipping render."
+    exit 0
+}
+UNKNOWN_FILE="$(mktemp)"
+# shellcheck disable=SC2064  # expand TMP now: the trap must see this exact path
+trap "rm -f '$TMP' '$UNKNOWN_FILE'" EXIT
+
+if ! awk -v ufile="$UNKNOWN_FILE" '
+# Every placeholder in the template sits inside a double-quoted YAML scalar, so
+# backslashes and double quotes in a value must be escaped before insertion;
+# without this a base_url containing a quote would render invalid YAML.
+function yaml_escape(s,    out, i, c) {
+    out = ""
+    for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == "\\") out = out "\\\\"
+        else if (c == "\"") out = out "\\\""
+        else out = out c
+    }
+    return out
+}
+function render(line,    out, i, j, tok, val) {
+    out = ""
+    while ((i = index(line, "@@")) > 0) {
+        out = out substr(line, 1, i - 1)
+        line = substr(line, i + 2)
+        j = index(line, "@@")
+        if (j == 0) { return out "@@" line }   # unterminated token
+        tok = substr(line, 1, j - 1)
+        line = substr(line, j + 2)
+        if (tok in ENVIRON) {
+            out = out yaml_escape(ENVIRON[tok])
+            if (ENVIRON[tok] == "")
+                unknown = unknown (unknown == "" ? "" : ", ") tok
+        } else {
+            unknown = unknown (unknown == "" ? "" : ", ") tok
+        }
+    }
+    return out line
+}
+{
+    src = $0
+    out = render(src)
+    # Drop a key whose substituted value is empty, so optional settings such as
+    # base_url or public_url vanish instead of becoming `key: ""`.
+    if (src ~ /@@/ && out ~ /^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*:[[:space:]]*("")?[[:space:]]*$/)
+        next
+    print out
+}
+END { if (unknown != "") print unknown > ufile }
+' "$TEMPLATE" >"$TMP"; then
+    warn "rendering failed; skipping."
+    exit 0
+fi
+
+UNKNOWN="$(cat "$UNKNOWN_FILE" 2>/dev/null || true)"
+
+if [ -n "$UNKNOWN" ]; then
+    warn "these placeholders had no value in the environment: ${UNKNOWN}"
+    warn "check for a typo, or set them in .env."
+fi
+
+if [ ! -s "$TMP" ]; then
+    warn "rendered output is empty; skipping."
+    exit 0
+fi
+
+# `model.default` is the one key Hermes cannot run without. Warn, but still
+# write the file, so Hermes itself reports the problem in its own terms.
+# Matches both `default: name` and `default: "name"`, and rejects `default: ""`.
+if ! grep -qE '^[[:space:]]+default:[[:space:]]*("[^"]+"|[^"[:space:]]+)' "$TMP"; then
+    warn "the rendered config has no usable model.default because HERMES_MODEL is unset."
+fi
+
+# --- Install ----------------------------------------------------------------
+if ! cp "$TMP" "$TARGET"; then
+    warn "could not write ${TARGET}; skipping."
+    exit 0
+fi
+
+# chown before chmod: the file holds no secrets but stays private to the
+# runtime user. chown fails harmlessly on mounts that do not support it.
+if ! chown "${RUNTIME_UID}:${RUNTIME_UID}" "$TARGET" 2>/dev/null; then
+    warn "chown ${RUNTIME_UID} on ${TARGET} failed; continuing (the mount may not support it)."
+fi
+chmod 0600 "$TARGET" 2>/dev/null || true
+
+log "rendered ${TARGET} (uid=${RUNTIME_UID}, model='${HERMES_MODEL:-<unset>}')."
+log "the API key stayed in the environment; only key_env=OPENAI_API_KEY was written."
+
+exit 0
