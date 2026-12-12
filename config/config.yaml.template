@@ -38,13 +38,24 @@ model:
 # HERMES_DASHBOARD_BASIC_AUTH_USERNAME/PASSWORD/SECRET must be set in .env —
 # otherwise startup fails closed.
 #
+# `port` is the one key written as a ${env:...} reference rather than a rendered
+# literal, on purpose. Compose publishes the host port from WEBAPP_PORT in .env,
+# while the app binds its own listener from webapp.port — so a literal here would
+# freeze the value at first boot and silently drift from Compose the next time
+# WEBAPP_PORT changes, leaving the published port with nothing behind it
+# (expressed as a connection refused, not a config error). Hermes expands
+# ${env:VAR} at config load, so both sides read one value and cannot disagree.
+# If WEBAPP_PORT is unset the ref stays literal, Hermes falls back to its
+# DEFAULT_PORT (9120) and Compose to its own ${WEBAPP_PORT:-9120} — still equal.
+# Do not "tidy" this into @@WEBAPP_PORT@@.
+#
 # The deprecated dashboard (HERMES_DASHBOARD=1, port 9119) is intentionally not
 # configured here. Use the Webapp.
 webapp:
   enabled: @@WEBAPP_ENABLED@@
   host: 0.0.0.0
-  port: @@WEBAPP_PORT@@
-  public_url: "@@WEBAPP_PUBLIC_URL@@"
+  port: ${env:WEBAPP_PORT}
+  public_url: ${env:WEBAPP_PUBLIC_URL}
 
 # --- API server (OpenAI-compatible, port 8642) -------------------------------
 # Configured through API_SERVER_* environment variables, which take precedence
