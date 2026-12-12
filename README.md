@@ -23,6 +23,14 @@ jarvis/hermes-docker/
 
 ---
 
+## Requirements
+
+`make` must be installed. It is not part of the Docker install — add it with
+your package manager (`apt-get install make`, `dnf install make`,
+`brew install make`).
+
+---
+
 ## Quick start
 
 ```bash

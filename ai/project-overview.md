@@ -101,6 +101,14 @@ Runtime directories are created by `make init` and are **not** committed:
 
 ---
 
+## Requirements
+
+`make` must be installed — it is the entry point for every command in this
+project, and it is **not** included with Docker. Install it with your package
+manager (`apt-get install make`, `dnf install make`, `brew install make`).
+
+---
+
 ## Quick Start
 
 ```bash
