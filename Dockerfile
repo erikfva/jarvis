@@ -47,5 +47,15 @@ COPY config/config.yaml.template /opt/hermes-templates/config.yaml.template
 # 01-hermes-setup (UID remap, volume ownership, config seeding, migrations).
 COPY scripts/00-render-config /etc/cont-init.d/00-render-config
 
+# Provider-key bridge. The 016- prefix puts it AFTER the official
+# 01-hermes-setup (which seeds /opt/data/.env only when it is absent, chowns
+# it, and appends the generated API_SERVER_KEY) and BEFORE 02-reconcile-profiles
+# starts the gateway. Creating .env earlier would suppress that seed.
+# Source variable: HERMES_KEY_SOURCE (default OPENAI_API_KEY). Destination name:
+# HERMES_PROVIDER_KEY_ENV, else model.key_env from config.yaml, else
+# OPENAI_API_KEY.
+COPY scripts/016-inject-provider-key /etc/cont-init.d/016-inject-provider-key
+
 RUN chmod 0755 /etc/cont-init.d/00-render-config \
+ && chmod 0755 /etc/cont-init.d/016-inject-provider-key \
  && chmod 0644 /opt/hermes-templates/config.yaml.template

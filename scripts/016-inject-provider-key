@@ -1,0 +1,208 @@
+#!/command/with-contenv bash
+# =============================================================================
+# 016-inject-provider-key — copy OPENAI_API_KEY into the data-dir .env
+# =============================================================================
+# Installed at /etc/cont-init.d/016-inject-provider-key, so s6-overlay runs it
+# AFTER 01-hermes-setup (which seeds the data-dir .env and appends the generated
+# API_SERVER_KEY) and BEFORE 02-reconcile-profiles / the supervised gateway
+# services start.
+#
+# Running after 01-hermes-setup matters: stage2's seed_one only copies
+# .env.example when the data-dir .env is ABSENT. Creating the file earlier would
+# suppress that seed and the generated API_SERVER_KEY append.
+#
+# Why this exists
+#   Hermes resolves a model-provider credential through ``key_env`` in
+#   config.yaml, which names a variable that must be present in the profile
+#   secret scope — i.e. in the data directory's own .env, not merely in the
+#   container's process environment. Compose passes OPENAI_API_KEY as an
+#   environment variable, which the *gateway process* can read but the
+#   credential resolver looks for under a possibly different name.
+#
+#   This hook bridges the two: it copies the value of OPENAI_API_KEY (or
+#   HERMES_PROVIDER_KEY overrides) from the container environment into
+#   ${HERMES_HOME}/.env under the name config.yaml's model.key_env points at.
+#
+# Which name to write
+#   1. HERMES_PROVIDER_KEY_ENV, if set — the exact variable name to write.
+#   2. Otherwise ``key_env:`` from ${HERMES_HOME}/config.yaml's model block.
+#   3. Otherwise OPENAI_API_KEY — the template's default.
+#
+# Safety
+#   - The key is never printed to stdout or logs.
+#   - Existing non-empty values in the data-dir .env are left untouched unless
+#     HERMES_INJECT_PROVIDER_KEY_FORCE=1, so a key set by the official setup
+#     wizard is never silently overwritten.
+#   - This script never aborts the boot: any problem is reported as a warning
+#     and the container continues with whatever the official setup would use.
+# =============================================================================
+
+set -u
+
+log() { printf '016-inject-provider-key: %s\n' "$*"; }
+warn() { printf '016-inject-provider-key: %s\n' "$*" >&2; }
+
+is_true() {
+    case "${1:-}" in
+        1 | true | TRUE | True | yes | YES | on | ON) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+DATA_DIR="${HERMES_HOME:-/opt/data}"
+ENV_FILE="${DATA_DIR}/.env"
+CONFIG_FILE="${DATA_DIR}/config.yaml"
+
+[ -d "$DATA_DIR" ] || {
+    warn "data directory ${DATA_DIR} does not exist; skipping."
+    exit 0
+}
+
+# --- Determine the source value ---------------------------------------------
+# HERMES_KEY_SOURCE names the environment variable holding the actual secret.
+# Default OPENAI_API_KEY; a deployment that uses a distinctly-named var can
+# point this at it.
+KEY_SOURCE="${HERMES_KEY_SOURCE:-OPENAI_API_KEY}"
+eval "KEY_VALUE=\${${KEY_SOURCE}:-}"
+
+if [ -z "${KEY_VALUE:-}" ]; then
+    warn "${KEY_SOURCE} is empty in the container environment; nothing to inject."
+    warn "set it in .env (see .env.example) and redeploy."
+    exit 0
+fi
+
+# --- Determine the destination variable name --------------------------------
+TARGET_NAME=""
+if [ -n "${HERMES_PROVIDER_KEY_ENV:-}" ]; then
+    TARGET_NAME="${HERMES_PROVIDER_KEY_ENV}"
+else
+    # Read model.key_env from the rendered config, without a YAML parser.
+    # Matches only the top-level model: block (two-space indent, no nesting).
+    if [ -f "$CONFIG_FILE" ]; then
+        TARGET_NAME="$(
+            awk '
+                /^model:[[:space:]]*$/ { inmodel = 1; next }
+                /^[^[:space:]#]/ { inmodel = 0 }
+                inmodel && /^[[:space:]]+key_env:[[:space:]]*/ {
+                    sub(/^[[:space:]]+key_env:[[:space:]]*/, "")
+                    sub(/[[:space:]]+$/, "")
+                    gsub(/^["\047]|["\047]$/, "")
+                    print
+                    exit
+                }
+            ' "$CONFIG_FILE" 2>/dev/null
+        )"
+    fi
+    [ -n "$TARGET_NAME" ] || TARGET_NAME="OPENAI_API_KEY"
+fi
+
+# A key_env that is an env reference is not a plain variable name.
+case "$TARGET_NAME" in
+    *'${'*)
+        warn "model.key_env in config.yaml is an env reference (${TARGET_NAME});"
+        warn "set HERMES_PROVIDER_KEY_ENV to the literal variable name to write."
+        exit 0
+        ;;
+esac
+
+log "injecting ${KEY_SOURCE} into ${ENV_FILE} as ${TARGET_NAME}"
+
+# --- Ensure the data-dir .env exists ----------------------------------------
+# 01-hermes-setup normally creates it, but this hook runs first, so create a
+# private empty file when it is missing; the official stage then adds to it.
+if [ ! -f "$ENV_FILE" ]; then
+    if ! : >"$ENV_FILE" 2>/dev/null; then
+        warn "could not create ${ENV_FILE}; skipping."
+        exit 0
+    fi
+    log "created ${ENV_FILE}"
+fi
+
+# --- Existing value? ---------------------------------------------------------
+# Read the current value (if any) without echoing it.
+CURRENT=""
+if grep -qE "^[[:space:]]*(export[[:space:]]+)?${TARGET_NAME}=" "$ENV_FILE" 2>/dev/null; then
+    CURRENT="$(
+        awk -v n="$TARGET_NAME" '
+            $0 ~ "^[[:space:]]*(export[[:space:]]+)?" n "=" {
+                sub("^[[:space:]]*(export[[:space:]]+)?" n "=", "")
+                print
+                exit
+            }
+        ' "$ENV_FILE" 2>/dev/null
+    )"
+fi
+
+if [ -n "$CURRENT" ] && ! is_true "${HERMES_INJECT_PROVIDER_KEY_FORCE:-}"; then
+    log "${TARGET_NAME} is already set in the data-dir .env; leaving it untouched."
+    log "set HERMES_INJECT_PROVIDER_KEY_FORCE=1 to overwrite (keeps a backup)."
+    exit 0
+fi
+
+# --- Rewrite the file atomically --------------------------------------------
+# awk + ENVIRON keeps the value byte-exact (the same reason 00-render-config
+# avoids sed): a key containing &, \, " or | must never be interpreted.
+TMP="$(mktemp "${ENV_FILE}.tmp.XXXXXX" 2>/dev/null)" || {
+    warn "mktemp failed; skipping injection."
+    exit 0
+}
+# shellcheck disable=SC2064  # expand TMP now: the trap must see this path
+trap "rm -f '$TMP'" EXIT
+
+if [ -n "$CURRENT" ]; then
+    BACKUP="${ENV_FILE}.bak.$(date -u +%Y%m%dT%H%M%SZ)"
+    if cp -p "$ENV_FILE" "$BACKUP" 2>/dev/null; then
+        log "existing ${TARGET_NAME} backed up to ${BACKUP}"
+    else
+        warn "could not back up ${ENV_FILE}; aborting to avoid data loss."
+        exit 0
+    fi
+fi
+
+if ! TARGET_NAME="$TARGET_NAME" KEY_VALUE="$KEY_VALUE" awk '
+    BEGIN { name = ENVIRON["TARGET_NAME"]; value = ENVIRON["KEY_VALUE"]; written = 0 }
+    {
+        # Replace an existing assignment (tolerating an optional `export `).
+        if ($0 ~ "^[[:space:]]*(export[[:space:]]+)?" name "=") {
+            if (!written) { print name "=" value; written = 1 }
+            next
+        }
+        print
+    }
+    END { if (!written) { print name "=" value; written = 1 } }
+' "$ENV_FILE" >"$TMP"; then
+    warn "rewrite failed; skipping injection."
+    exit 0
+fi
+
+if [ ! -s "$TMP" ]; then
+    warn "rewritten file is empty; skipping injection."
+    exit 0
+fi
+
+# 01-hermes-setup will fix ownership, but keep it right if that stage is a
+# no-op on an already-initialised volume. chown fails harmlessly when the
+# bind mount does not support it.
+if [ -f "$ENV_FILE" ]; then
+    OWNER="$(stat -c '%u:%g' "$ENV_FILE" 2>/dev/null || echo "")"
+else
+    OWNER=""
+fi
+
+if ! cp "$TMP" "$ENV_FILE.tmpinstall" 2>/dev/null; then
+    warn "could not write ${ENV_FILE}; skipping."
+    exit 0
+fi
+if [ -n "$OWNER" ]; then
+    chown "$OWNER" "$ENV_FILE.tmpinstall" 2>/dev/null || true
+else
+    chown "${HERMES_UID:-10000}:${HERMES_GID:-10000}" "$ENV_FILE.tmpinstall" 2>/dev/null || true
+fi
+chmod 600 "$ENV_FILE.tmpinstall" 2>/dev/null || true
+mv -f "$ENV_FILE.tmpinstall" "$ENV_FILE" 2>/dev/null || {
+    warn "could not install ${ENV_FILE}; skipping."
+    exit 0
+}
+
+log "wrote ${TARGET_NAME} to ${ENV_FILE} (value not shown)."
+exit 0
