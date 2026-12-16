@@ -39,6 +39,7 @@ $EDITOR .env       # set OPENAI_BASE_URL, OPENAI_API_KEY, HERMES_MODEL
 make check         # validates .env and docker-compose.yml
 make up            # builds and starts
 make logs          # follow the startup
+make down          # stop
 ```
 
 Then:
@@ -109,7 +110,7 @@ Placeholders that resolve to an empty value have their whole line dropped, so
 optional keys such as `public_url` disappear cleanly instead of becoming `""`.
 The script never aborts the boot: it warns and lets the official setup continue.
 
-### The API key is never written to disk
+### The API key value never lands in `config.yaml`
 
 The template writes the *name* of the variable, not its value:
 
@@ -118,12 +119,21 @@ model:
   default: "claude-opus"
   provider: custom
   base_url: "http://host.docker.internal:4000/v1"
-  key_env: OPENAI_API_KEY      # the secret stays in the environment
+  key_env: OPENAI_API_KEY      # name only — value bridged into data/.env by 016
 ```
 
-`OPENAI_API_KEY` reaches the container only as an environment variable. It is
-not in `config.yaml`, not in the image (`.dockerignore` excludes `.env`), and
-not in any rendered file.
+`OPENAI_API_KEY` reaches the container as an environment variable via Compose.
+It is not in `config.yaml`, not in the image (`.dockerignore` excludes `.env`),
+and never appears in the logs. One deliberate exception: Hermes resolves
+`key_env` against the data directory's own `.env` (the profile secret scope),
+not the gateway process environment, so a second boot hook —
+`016-inject-provider-key`, running after the official `01-hermes-setup` has
+seeded `data/.env` — bridges the value into `/opt/data/.env` under the
+`key_env` name, mode `0600`. An existing non-empty entry there (e.g. set by
+the `setup` wizard) is left untouched unless
+`HERMES_INJECT_PROVIDER_KEY_FORCE=1`. Overrides: `HERMES_KEY_SOURCE` (env var
+holding the secret, default `OPENAI_API_KEY`) and `HERMES_PROVIDER_KEY_ENV`
+(name to write, default: `model.key_env` from `config.yaml`).
 
 ### Why `base_url` is written literally
 
@@ -338,6 +348,22 @@ make clean         # remove containers + images (data kept)
 make distclean     # DESTRUCTIVE: also removes data and backups
 ```
 
+### Stopping the server
+
+```bash
+make down
+```
+
+This stops and removes the container. Your state in `./data` (sessions,
+memories, config) and the built image are preserved. Start it again with
+`make up`.
+
+| Command | Effect |
+|---|---|
+| `make down` | Stop and remove the container. Data and image preserved. **Use this for a normal stop.** |
+| `make clean` | `make down`, plus remove the locally built images. Data preserved. |
+| `make distclean` | Also remove the images and **delete `./data`, `backups/` and `dist/`**. Destructive and asks for confirmation — do not use it just to stop the server. |
+
 Logs live in two places: `docker logs` (the gateway tees there) and
 `data/logs/` (`agent.log`, `errors.log`, `container-boot.log`,
 `gateways/<profile>/current`).
@@ -397,7 +423,9 @@ what was not.
   the bearer key and 200 with it.
 - The gateway runs as the `hermes` user; the Webapp reports
   `auth_required: true` and serves the sign-in page (data routes return 401).
-- The API key never appears in `/opt/data`.
+- The API key value never appears in `config.yaml`, the image or the logs; by
+  design it is bridged into `/opt/data/.env` (mode `0600`) by
+  `016-inject-provider-key` under the `key_env` name.
 - Values containing `&`, `\`, `|` and `"` render byte-exact (the template is
   parsed with `awk` + `ENVIRON`, not `sed`/`envsubst`, so replacement text is
   never interpreted).
@@ -419,8 +447,13 @@ what was not.
    *Fallback*: if authentication fails, use a name unique to your endpoint —
    ```
    .env:   HERMES_CUSTOM_API_KEY=sk-...
+           HERMES_PROVIDER_KEY_ENV=HERMES_CUSTOM_API_KEY
+           HERMES_KEY_SOURCE=HERMES_CUSTOM_API_KEY   # if that is where the secret lives
    template:   key_env: HERMES_CUSTOM_API_KEY
    ```
+   (`016-inject-provider-key` then bridges the value into `data/.env` under
+   the unique name; re-render `config.yaml` with `HERMES_FORCE_RENDER_CONFIG=1`
+   after changing the template.)
    or set `HERMES_PROVIDER=openai-api`, the one provider that officially honours
    `OPENAI_BASE_URL` directly. Check with `make logs` (a 401 on the first
    request makes this obvious).

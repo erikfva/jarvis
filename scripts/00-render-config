@@ -227,6 +227,6 @@ fi
 chmod 0600 "$TARGET" 2>/dev/null || true
 
 log "rendered ${TARGET} (uid=${RUNTIME_UID}, model='${HERMES_MODEL:-<unset>}')."
-log "the API key stayed in the environment; only key_env=OPENAI_API_KEY was written."
+log "no key value was written to config.yaml; only key_env=OPENAI_API_KEY (016-inject-provider-key bridges the value into data/.env)."
 
 exit 0

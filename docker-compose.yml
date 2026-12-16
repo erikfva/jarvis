@@ -55,13 +55,18 @@ services:
       - .env
 
     # Passed explicitly (rather than relying on env_file alone) so Compose
-    # validates them at parse time. The API key reaches the container only as an
-    # environment variable — never written to config.yaml or any other file.
+    # validates them at parse time. The API key reaches the container as an
+    # environment variable and is never written to config.yaml, the image or
+    # the logs; at boot, 016-inject-provider-key bridges its value into
+    # /opt/data/.env (0600) under the name config.yaml's key_env points at.
     environment:
       HERMES_UID: ${HERMES_UID:-10000}
       HERMES_GID: ${HERMES_GID:-10000}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL}
       OPENAI_API_KEY: ${OPENAI_API_KEY}
+      HERMES_KEY_SOURCE: ${HERMES_KEY_SOURCE:-OPENAI_API_KEY}
+      HERMES_PROVIDER_KEY_ENV: ${HERMES_PROVIDER_KEY_ENV:-}
+      HERMES_INJECT_PROVIDER_KEY_FORCE: ${HERMES_INJECT_PROVIDER_KEY_FORCE:-}
       HERMES_MODEL: ${HERMES_MODEL}
       HERMES_PROVIDER: ${HERMES_PROVIDER:-custom}
       HERMES_FORCE_RENDER_CONFIG: ${HERMES_FORCE_RENDER_CONFIG:-}

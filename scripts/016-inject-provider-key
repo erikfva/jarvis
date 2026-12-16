@@ -108,8 +108,8 @@ esac
 log "injecting ${KEY_SOURCE} into ${ENV_FILE} as ${TARGET_NAME}"
 
 # --- Ensure the data-dir .env exists ----------------------------------------
-# 01-hermes-setup normally creates it, but this hook runs first, so create a
-# private empty file when it is missing; the official stage then adds to it.
+# 01-hermes-setup normally creates it (this hook runs after that stage); create
+# a private empty file only as a fallback if it is somehow still missing.
 if [ ! -f "$ENV_FILE" ]; then
     if ! : >"$ENV_FILE" 2>/dev/null; then
         warn "could not create ${ENV_FILE}; skipping."
