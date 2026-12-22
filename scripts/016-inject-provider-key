@@ -63,7 +63,15 @@ CONFIG_FILE="${DATA_DIR}/config.yaml"
 # Default OPENAI_API_KEY; a deployment that uses a distinctly-named var can
 # point this at it.
 KEY_SOURCE="${HERMES_KEY_SOURCE:-OPENAI_API_KEY}"
-eval "KEY_VALUE=\${${KEY_SOURCE}:-}"
+if [[ ! "$KEY_SOURCE" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    warn "HERMES_KEY_SOURCE must be a variable name (letters, digits, underscores; not starting with a digit); skipping."
+    exit 0
+fi
+if [[ -v "$KEY_SOURCE" ]]; then
+    KEY_VALUE="${!KEY_SOURCE}"
+else
+    KEY_VALUE=""
+fi
 
 if [ -z "${KEY_VALUE:-}" ]; then
     warn "${KEY_SOURCE} is empty in the container environment; nothing to inject."
@@ -104,6 +112,11 @@ case "$TARGET_NAME" in
         exit 0
         ;;
 esac
+
+if [[ ! "$TARGET_NAME" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    warn "provider key destination must be a variable name (letters, digits, underscores; not starting with a digit); skipping."
+    exit 0
+fi
 
 log "injecting ${KEY_SOURCE} into ${ENV_FILE} as ${TARGET_NAME}"
 

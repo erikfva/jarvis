@@ -47,7 +47,7 @@ DATE := $(shell date -u +%Y%m%dT%H%M%SZ)
 
 # ----------------------------------------------------------------------------
 .PHONY: help init build buildx up down restart logs ps shell setup versions \
-        update push save load backup check render health clean distclean
+        update push save load backup check render configure health clean distclean
 
 help: ## Show this help
 	@echo "Hermes Agent — Docker deployment"
@@ -206,6 +206,11 @@ backup: ## Snapshot the data directory to backups/
 render: ## Re-render /opt/data/config.yaml from the template (keeps a backup)
 	@echo "==> forcing a re-render; the existing config.yaml is backed up inside the data dir"
 	HERMES_FORCE_RENDER_CONFIG=1 $(COMPOSE) up -d --force-recreate hermes
+	@echo "==> check: make logs"
+
+configure: ## Apply current .env model settings and provider key to Hermes
+	@echo "==> applying .env settings; config.yaml and data/.env are backed up before replacement"
+	HERMES_FORCE_RENDER_CONFIG=1 HERMES_INJECT_PROVIDER_KEY_FORCE=1 $(COMPOSE) up -d --build --force-recreate hermes
 	@echo "==> check: make logs"
 
 clean: ## Stop the stack and remove the built images (data is preserved)

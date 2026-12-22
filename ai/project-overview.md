@@ -124,6 +124,11 @@ make up            # builds and starts
 make logs          # follow the boot
 ```
 
+After changing model settings or the provider credential in `.env`, run
+`make configure` to rebuild/recreate the container, re-render `data/config.yaml`
+and refresh the provider key in `data/.env` (the prior config and any replaced
+non-empty provider-key entry get timestamped backups).
+
 `make init` prints the generated Webapp password **once** — save it. Verify:
 
 ```bash
@@ -196,6 +201,9 @@ bridges the two:
   the official `setup` wizard) is left untouched unless
   `HERMES_INJECT_PROVIDER_KEY_FORCE=1` (then a timestamped `.env.bak.<ts>` is
   kept first).
+- **Variable names are validated:** source and destination names must be valid
+  shell environment variable names before lookup or file rewriting. The source
+  is read with Bash indirect expansion, not `eval`.
 - **Placement is load-bearing:** it must run *after* `01-hermes-setup`, which
   seeds `data/.env` from `.env.example` only when the file is absent and appends
   the generated `API_SERVER_KEY`. Creating `.env` earlier would suppress that
@@ -470,11 +478,12 @@ Be careful with:
 Verify these before relying on them; each was documented with a fallback in
 `README.md` §"Assumptions and verification" (line 373):
 
-1. **`key_env: OPENAI_API_KEY` for a custom endpoint is inferred, not confirmed**
-   against a real endpoint. The `016` bridge only guarantees the value is
-   present in `data/.env` under that name; whether upstream's resolver honours
-   it for `provider: custom` is the unverified part. Fallback: use a unique
-   name — set `key_env: HERMES_CUSTOM_API_KEY` in the template/config,
+1. **Provider auth has not been tested against a live endpoint in this
+   deployment.** Current Hermes environment-variable docs list
+   `OPENAI_API_KEY` for a custom OpenAI-compatible endpoint paired with
+   `OPENAI_BASE_URL`. The deployment-specific live request remains unverified.
+   Fallback if authentication fails: use a unique name — set
+   `key_env: HERMES_CUSTOM_API_KEY` in the template/config,
    `HERMES_PROVIDER_KEY_ENV=HERMES_CUSTOM_API_KEY` (and `HERMES_KEY_SOURCE` if
    the secret itself lives under a different env var) — or
    `HERMES_PROVIDER=openai-api`.

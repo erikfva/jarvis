@@ -143,6 +143,25 @@ targets arbitrary OpenAI-compatible servers (LiteLLM, vLLM, Ollama, …), the UR
 is written explicitly into `config.yaml` and `HERMES_PROVIDER` defaults to
 `custom`. See [Assumptions](#assumptions-and-verification) below.
 
+### Apply changes from `.env`
+
+After editing model settings or provider credentials in the host `.env`, run:
+
+```bash
+make configure
+```
+
+This rebuilds the wrapper image, recreates the container, re-renders
+`data/config.yaml` from the template, and overwrites the matching provider key
+in `data/.env`. The existing config gets a timestamped backup; an existing
+provider-key entry gets a backup before replacement. Use this
+when changing `OPENAI_BASE_URL`, `HERMES_MODEL`, `HERMES_PROVIDER`,
+`HERMES_MODEL_CONTEXT_LENGTH`, or `OPENAI_API_KEY`. The command applies all
+current `.env` values, so the stored provider key follows the host value.
+
+For a config-only re-render that preserves the provider key already in
+`data/.env`, use `make render`.
+
 ### To re-render on purpose
 
 ```bash
@@ -436,15 +455,12 @@ what was not.
 
 **Assumptions, with a fallback for each:**
 
-1. **`OPENAI_API_KEY` as the credential for a custom endpoint.** The
-   configuration docs say a custom/OpenAI-compatible provider uses whatever name
-   you give via `key_env`, and the environment-variable reference describes
-   `OPENAI_API_KEY` as the key for a custom OpenAI-compatible endpoint when
-   `OPENAI_BASE_URL` is set — scoped to that URL's exact origin. The docs do not
-   state that `key_env: OPENAI_API_KEY` is honoured for `provider: custom`
-   without `OPENAI_BASE_URL`, so this is inferred, **not confirmed by a live
-   call to a real endpoint**.
-   *Fallback*: if authentication fails, use a name unique to your endpoint —
+1. **Provider auth against a real deployment has not been exercised here.**
+   Current Hermes docs list `OPENAI_API_KEY` as valid for a custom
+   OpenAI-compatible endpoint when paired with `OPENAI_BASE_URL`, scoped to that
+   endpoint's exact origin. The remaining gap is live verification with this
+   wrapper and a real endpoint, not whether Hermes documents this credential
+   name. If authentication fails, use a name unique to your endpoint —
    ```
    .env:   HERMES_CUSTOM_API_KEY=sk-...
            HERMES_PROVIDER_KEY_ENV=HERMES_CUSTOM_API_KEY
