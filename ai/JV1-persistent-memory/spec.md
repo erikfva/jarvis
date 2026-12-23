@@ -6,9 +6,9 @@
 **Priority:** High\
 **Operator Environment:** Provider-agnostic development/administration workspace\
 **Deployment Host:** Provider-agnostic VPS running standalone Docker container\
-**Backup Destination:** Private Hugging Face Storage Bucket\
+**Backup Destination:** Private, validated S3-compatible object storage\
 **Backup Technology:** Restic\
-**Document Version:** 1.1\
+**Document Version:** 1.3\
 **Date:** 2026-12-23
 
 ------------------------------------------------------------------------
@@ -29,8 +29,9 @@ deleted, corrupted, or otherwise unavailable. Recovery may be performed
 from any suitable replacement workspace onto a Docker host at any VPS provider.
 
 Hermes must continue using its existing local filesystem for runtime
-data. Restic will create consistent snapshots and upload them to a
-private Hugging Face Storage Bucket. Backups must be encrypted
+data. Restic will create consistent snapshots and upload them to private,
+validated S3-compatible object storage. Hugging Face Storage Buckets may be
+evaluated, but are not the only permitted provider. Backups must be encrypted
 client-side before leaving the backup runner environment.
 
 The implementation must include backup automation, retention management,
@@ -44,8 +45,16 @@ project image, then a standalone Docker container runs that image on a VPS
 from any provider. Production deployment must not require Compose. The
 production host and the operator workspace's Docker context are separate environments;
 the development data path must not be assumed to be the production backup
-source. No CI/CD workflow is currently checked into this repository; the
-image pipeline is a future production prerequisite.
+source. No CI/CD workflow is currently checked into this repository; adding
+and validating that workflow is an implementation requirement before
+production use with real user data.
+
+Repository review on 2026-12-23 confirmed that `make push` can manually
+publish the tagged image, but it is not a CI/CD workflow and does not provide
+the production digest or standalone service configuration. The current
+Compose file is the only checked-in runtime definition. Treat production
+deployment identity, paths, and launch configuration as unknown until a
+production deployment exists and these values are recorded from that host.
 
 ``` text
 Development:
@@ -58,17 +67,18 @@ CI/CD pipeline → published project image
     └── persistent host data directory mounted at /opt/data
 ```
 
-The development workspace is configured to access a Docker daemon for
-development. Confirm whether the active setup uses the socket below or
-another Docker context:
+The development workspace may access a Docker daemon for development. Confirm
+whether the active setup uses the socket below or another Docker context
+before designing a helper-container workflow; this review does not establish
+that the socket is mounted or usable:
 
 ``` text
 /var/run/docker.sock
 ```
 
 The development Compose service mounts the configured `HERMES_DATA_DIR` at
-`/opt/data`. For the default project configuration, this is `./data`. The
-Resolve the absolute workspace path from `HERMES_DATA_DIR`; confirm how the
+`/opt/data`. For the default project configuration, this is `./data`. Resolve
+the absolute workspace path from `HERMES_DATA_DIR`; confirm how the
 development Docker daemon resolves it before using it from a helper container.
 Production uses the persistent host directory configured for the standalone
 container; its location is determined on each deployment host and is not
@@ -87,6 +97,19 @@ accessible from the development workspace container. Validate the development
 path mapping. For production backups, run the backup process on the VPS or
 provide an explicitly secured connection to that host's data directory. This
 does not constrain which provider supplies the deployment host.
+
+Before implementing backup automation, record a path-discovery procedure and
+the observed result for each environment. Resolve relative bind paths against
+the Compose project directory and inspect the actual container mount with
+`docker inspect`; record the active Docker context/daemon and verify that the
+backup runner sees the same source. For named volumes, record the volume name,
+driver, Docker host, and mountpoint as reported by `docker volume inspect`;
+do not assume the mountpoint is visible inside the operator workspace. On the
+production VPS, identify the actual standalone mount and host source directly.
+For each source, verify read access to all required paths, free space for
+staging and restore, owner UID/GID, and resulting file permissions. If the
+runner cannot access the source directly, use a documented secure transfer or
+host-local process; do not infer access from the presence of a Docker socket.
 
 ## 3. Business Goal
 
@@ -117,7 +140,7 @@ caused by operator-workspace or deployment-host failure.
 -   Create consistent backups of SQLite databases, including databases
     using WAL mode.
 -   Encrypt backups locally with Restic.
--   Store snapshots in a private Hugging Face Storage Bucket.
+-   Store snapshots in private, validated S3-compatible object storage.
 -   Schedule automatic backups every six hours.
 -   Configure snapshot retention and pruning.
 -   Log backup outcomes and detect failures.
@@ -126,7 +149,7 @@ caused by operator-workspace or deployment-host failure.
 
 ### Out of Scope
 
--   Moving Hermes runtime storage to Hugging Face.
+-   Moving Hermes runtime storage to remote object storage.
 -   Mounting a remote bucket as the live `/opt/data` directory.
 -   Changing Hermes application behavior or its database schema.
 -   Automatically recreating or deleting operator workspaces.
@@ -223,7 +246,8 @@ present:
 
 -   `Dockerfile`
 -   CI/CD workflow and image publishing configuration
--   Production image name, immutable digest, and release/version tag
+-   Production image name, immutable digest, and release/version tag, emitted
+    by CI/CD as a build artifact or release record
 -   Standalone container startup/service configuration and host mount paths
 -   Production environment variable names and non-secret configuration
     templates (never expose secret values outside the encrypted backup)
@@ -245,9 +269,72 @@ alone is not sufficient to start production.
 
 **Security requirement:** Persisted remote backup data containing secrets
 must exist only inside Restic-encrypted snapshots. Any temporary plaintext
-staging archive must be access-restricted and deleted after the Restic
-operation. Secrets must never be printed in logs, command output, or
-diagnostic reports.
+staging archive must be created with `umask 077` in a `0700` directory and
+have mode `0600`. It must be outside the live data directory and Restic source
+tree, must never be sent to shell logs or command output, and must be removed
+by a cleanup trap after success or failure. Secrets must never be printed in
+logs, command output, or diagnostic reports.
+
+The local `make backup` and `update.sh` pre-upgrade snapshots are operational
+rollback conveniences only. They are not encrypted, scheduled, off-host
+disaster-recovery backups and must not count toward the RPO, retention, or
+recovery acceptance criteria here. `make backup` currently writes a plaintext
+tar archive; it must not be treated as secret-protected storage. The DR backup
+and restore commands must be separate and clearly named and documented.
+
+### Restore secret and configuration precedence
+
+The restore runbook must preserve and state this precedence explicitly:
+
+1. A restored `/opt/data/config.yaml` is authoritative. The `00-render-config`
+   hook leaves an existing file untouched unless `HERMES_FORCE_RENDER_CONFIG=1`;
+   restore must not set that force flag. If the file is absent, the pinned
+   image's template render is a bootstrap fallback and must be recorded as
+   such, not described as restoration of the original config.
+2. A restored `/opt/data/.env` contains Hermes profile secrets and is part of
+   the encrypted payload. The `016-inject-provider-key` hook normally leaves
+   a non-empty provider key already in that file unchanged. Restore must keep
+   `HERMES_INJECT_PROVIDER_KEY_FORCE` unset/empty unless an explicit key
+   rotation is intended and documented. Verify the effective key variable
+   name matches restored `config.yaml` `model.key_env`.
+3. The production host environment file or secret manager supplies values
+   passed to Docker at startup, such as the provider source key and API/auth
+   environment variables. Its sanitized template is backed up with deployment
+   files; actual values are restored from the encrypted payload or retrieved
+   from each independent source named in the manifest. Do not assume the host
+   environment and `/opt/data/.env` are interchangeable.
+4. Before first restored startup, reconcile the host-provided values with the
+   restored config and data `.env`; record any intentional rotation, then
+   verify the hook logs show only variable names/status and never values.
+
+The restore test must cover an existing non-empty provider key in restored
+`/opt/data/.env`, an absent key, and an explicitly requested rotation, proving
+which source wins in each case and that unrelated secrets are unchanged.
+
+### Snapshot layout and recovery manifest
+
+Every Restic snapshot must carry stable deployment and backup-type tags. Each
+snapshot must contain a recovery manifest, the selected Hermes payload, and
+deployment files in a documented logical layout. For example:
+
+```text
+snapshot root/
+  manifest/recovery.yaml
+  hermes/<selected native archive or full data capture>
+  deployment/<versioned deployment files and sanitized templates>
+```
+
+The manifest must record backup timestamp, deployment ID, Hermes version and
+immutable image reference (registry/name plus digest), payload format and
+restore command, source host path or named-volume identity, container mount
+target, required UID/GID, deployment file locations, and Restic snapshot ID.
+It must identify each secret's recovery source without including secret
+values: encrypted Hermes payload or named independent secret store. It must
+reference the accepted exclusion register and identify the standalone
+Docker startup/service configuration needed to recreate the container without
+Compose. A sanitized `.env` template belongs in the deployment payload;
+actual host-level secret values must exist only in the encrypted payload or
+be retrieved from the named independent source.
 
 ## 6. Proposed Technical Architecture
 
@@ -258,7 +345,7 @@ CI/CD pipeline
                                  └── Hermes-consistent backup input
                                        └── Restic + host scheduler
                                              └── encrypted snapshots
-                                                   → private Hugging Face bucket
+                                                   → private S3-compatible object storage
 ```
 
 ### Architecture principles
@@ -267,22 +354,26 @@ CI/CD pipeline
     `/opt/data` directory.
 2.  Restic is responsible for snapshot creation, encryption, upload,
     retention, and restore.
-3.  Hugging Face is used as remote backup storage, not as live
-    application storage.
+3.  A validated S3-compatible provider is used as remote backup storage,
+    not as live application storage. Hugging Face Storage Buckets are one
+    candidate, not a requirement.
 4.  Backup credentials and the Restic repository password must not exist
     only in the workspace being protected.
 5.  Production backups must read the production VPS data directory. Run the
     backup process and scheduler on that VPS by default; the operator
     workspace's development bind mount or Docker daemon must not be assumed
     to expose production state.
-6.  The implementation must verify Hugging Face Storage Bucket endpoint
-    and S3-compatible API requirements before configuring Restic.
+6.  The implementation must verify the selected provider's endpoint,
+    authentication, and S3-compatible API behavior before configuring Restic.
 
-### Production launch gate: S3 bucket details
+### Production data-use gate: remote storage details
 
-Obtain and validate the remote-storage details before starting the standalone
-production Hermes container for the first time. This gate does not apply to
-the development Compose service. Record, without recording secret values:
+The standalone production Hermes container may be started for deployment
+validation and smoke testing before remote backup is ready, provided it is not
+used with real production user data. Before real user data is stored or
+production use begins, obtain and validate the remote-storage details. This
+gate does not apply to the development Compose service. Record, without
+recording secret values:
 
 -   Private bucket name and the exact S3-compatible endpoint URL.
 -   Region or location setting, if required by the bucket provider.
@@ -293,12 +384,12 @@ the development Compose service. Record, without recording secret values:
 -   Provider limits or behavior that affect Restic operation, including
     multipart uploads, object size limits, and supported delete/list calls.
 
-Before production launch, verify from the VPS that the credentials can access
-the intended private bucket and that the selected Restic backend can initialize
-or open the repository and complete a small encrypted test snapshot. Keep the
-Restic repository password in an independent recovery location. Do not start
-the production Hermes container until this storage configuration is verified
-and the backup path is documented.
+Before production use with real user data, verify from the VPS that the
+credentials can access the intended private bucket and that the selected
+Restic backend can initialize or open the repository and complete a small
+encrypted test snapshot. Keep the Restic repository password in an independent
+recovery location. Record this as a release/data-use gate; initial empty-data
+startup and smoke testing may happen earlier.
 
 ### Backup execution location
 
@@ -329,7 +420,21 @@ still present in the WAL file.
 
 The implementation must use one of the following safe approaches:
 
-### Preferred: Hermes-native backup archive
+### Capture-method decision: validate both approaches
+
+Do not select the recovery payload format from documentation alone. Before
+production use with real user data, prototype and compare both safe approaches
+below against the pinned Hermes image and discovered production data. Record
+archive contents, excluded paths, database coverage, capture duration, restore
+steps, and representative Restic upload size/deduplication. Then select one
+canonical format only after its omissions and restore behavior have been
+reviewed against the recovery requirements. Record that choice and accepted
+exclusions in the recovery manifest. Do not silently fall back to the other
+format if the canonical method fails; a fallback is allowed only if separately
+documented, approved, and restore-tested with its own unambiguous payload
+identification.
+
+### Approach A: Hermes-native backup archive
 
 -   Evaluate the version-pinned image's `hermes backup` command as the
     application-consistent capture step. The [official CLI documentation](https://hermesagent.com/docs/reference/cli-commands)
@@ -357,10 +462,10 @@ through SQLite), checkpoint caches, some regenerable runtime/cache data,
 browser-profile credential stores, symlinks, and device/socket entries. It
 preserves specific durable media and citation cache paths. The implementation
 must compare these exclusions with this spec's recovery scope and explicitly
-accept them or choose the stopped-filesystem alternative below. Do not claim
+accept them or choose Approach B. Do not claim
 that the Hermes archive includes the entire data directory.
 
-### Alternative: Graceful application shutdown and full filesystem capture
+### Approach B: Graceful application shutdown and full filesystem capture
 
 -   Stop Hermes gracefully.
 -   Confirm that all Hermes processes using the data directory are stopped;
@@ -372,11 +477,59 @@ that the Hermes archive includes the entire data directory.
     fails.
 
 The current repository's `make backup` target is a plain `tar` of
-`HERMES_DATA_DIR` and does not itself stop Hermes. The README currently says
-the gateway is stopped before that snapshot, which does not match the target.
-The implementation must not use that target as a live consistent backup
-without fixing its behavior or ensuring shutdown in the calling workflow.
-Never silently fall back to copying only `.db` files while SQLite is active.
+`HERMES_DATA_DIR`; it does not stop Hermes, check that Hermes is stopped, or
+provide a consistency guarantee. Although `update.sh` has a stop-and-backup
+workflow, invoking `make backup` directly while Hermes runs can capture
+inconsistent SQLite state. The README's statement that the gateway is stopped
+before a snapshot is true only for that calling workflow, not for the target
+itself. Before this target may be used by any backup workflow, either make it
+enforce a graceful stop/verify/capture/restart sequence or deprecate it and
+make it refuse to run while Hermes is active. Never rely on a caller's
+undocumented promise to stop Hermes. Raw copies of SQLite `.db` files while
+any process can write to them are forbidden, including as fallback after a
+native-backup error, exception, timeout, or partial archive. A consistency
+failure must abort, return non-zero, retain earlier snapshots, and report the
+failure without secret contents.
+
+### Capture-method acceptance criteria
+
+- Both approaches have been exercised against the pinned image and a
+  representative data directory before choosing the production format.
+- The native archive's actual included and excluded paths are compared with
+  the discovered inventory; every omitted path has a documented restore
+  impact and explicit acceptance.
+- The stopped-filesystem method demonstrates graceful stop, confirmation that
+  writers have exited, complete capture, and restart after both success and
+  injected failure.
+- A restore from each candidate is tested in an isolated destination, with
+  SQLite integrity and expected application state checked.
+- Capture duration and representative Restic storage/upload behavior are
+  recorded to inform the choice.
+- The production recovery manifest names the selected payload format and
+  gives matching restore instructions.
+- A test proves that native backup errors, timeouts, overlapping-backup exit
+  status, or incomplete archives cannot trigger a raw live SQLite copy.
+- `make backup` is either guarded by its own consistency enforcement or
+  deprecated with a clear failure message; no documented story treats the
+  current unguarded `tar` target as acceptable.
+
+### Native archive restore contract
+
+If the native archive is selected, the recovery runbook must use the pinned
+image and the documented `hermes import <archive.zip>` command with the
+archive mounted or copied to a protected restore path. Stop the gateway and
+all other writers before import; verify from the pinned release how to run
+the importer in a maintenance container while mounting the intended host data
+directory at `/opt/data`. The manifest must identify the exact target host
+path or named volume and immutable image digest. Do not import over an active
+gateway. Document when `--force` is appropriate; do not use it to bypass an
+unresolved target conflict. After import, verify the import exit status and
+warnings, file ownership/modes, all discovered SQLite databases with
+integrity checks, expected state and cron jobs, then perform a cold startup
+and functional check. Before import, preserve the target (or use an empty
+isolated restore destination); if import is incomplete or verification fails,
+discard/restore that pre-import copy, correct the cause, and repeat. Never
+continue production startup from a partial restore.
 
 ## 8. Jira Epic and Stories
 
@@ -409,7 +562,10 @@ the correct execution environment.
 
 **Tasks:** - Identify the production VPS data directory mounted at
 `/opt/data` and confirm the proposed on-host backup process can read it.
-- Check permissions and available disk space. - Confirm how the host-side
+- Resolve and validate bind-mount paths against the actual Docker daemon and
+context. If a named volume is used, inspect its name, driver, host, and
+mountpoint and prove how the backup runner reads and restores it. - Check
+permissions, UID/GID, and available staging/restore disk space. - Confirm how the host-side
 backup process will invoke Hermes' consistent backup command in the
 standalone container and stage its archive outside the live data directory.
 - Identify the CI/CD image reference and standalone deployment settings
@@ -422,24 +578,42 @@ required files without modifying the live data directory. - The production
 image reference, standalone startup settings, source directory, and backup
 file list are documented. - Development Compose data is not confused with
 production state.
+- Bind-mount and named-volume paths, Docker context, permissions, UID/GID,
+and runner visibility are recorded and validated for every environment in
+scope.
+- A checked-in CI/CD workflow builds and publishes the production image,
+records its immutable digest with its source revision and version tag, and
+makes that reference available to the recovery manifest.
+- The standalone startup configuration uses the published immutable image
+reference and the recorded data path without requiring Compose.
 
-### STORY HERMES-BACKUP-2 --- Configure Hugging Face remote storage
+CI/CD is an implementation deliverable, not a future assumption: add a
+repository workflow that builds and publishes the production image, records
+the pushed image's immutable digest with its source revision and version tag,
+and makes that reference available to the deployment/recovery manifest. The
+workflow must not publish production secrets. Document the standalone
+container startup configuration and verify it uses the published immutable
+reference and the recorded data mount; Compose remains a development tool.
+
+### STORY HERMES-BACKUP-2 --- Configure remote S3-compatible storage
 
 **User story:**\
 As the deployment owner, I want a private remote repository so that
 encrypted snapshots survive operator-workspace or deployment-host loss.
 
-**Tasks:** - Create or identify a private Hugging Face Storage Bucket. -
-Obtain the bucket name, exact endpoint, required region/location and S3
-options, and verify provider limits and supported operations. - Create a
+**Tasks:** - Select and configure a private S3-compatible object-storage
+provider. - Obtain the bucket name, exact endpoint, required region/location
+and S3 options, and verify provider limits and supported operations. Hugging
+Face Storage Buckets may be evaluated but are not mandatory. - Create a
 dedicated access token with minimum required permissions and store its
 delivery method securely. - Configure Restic on the VPS. - Initialize or
-open the repository and upload a small encrypted test snapshot before the
-first production Hermes startup.
+open the repository and upload a small encrypted test snapshot before
+production use with real user data.
 
-**Acceptance criteria:** - Before first production Hermes startup, Restic
+**Acceptance criteria:** - Before production use with real user data, Restic
 can initialize or access the remote repository from the VPS and upload/list
-a small encrypted test snapshot. - The bucket is private. - Credentials are
+a small encrypted test snapshot. Empty-data startup for deployment validation
+and smoke testing is allowed before this check. - The bucket is private. - Credentials are
 supplied securely and are not hardcoded in scripts. - The endpoint, bucket,
 required region/options, limits, and authentication method are documented
 without exposing secret values.
@@ -562,6 +736,12 @@ standalone Hermes container without Compose. - If the selected
 payload is a Hermes backup archive, restore it with the documented
 `hermes import` command and follow its gateway-stop requirements; if it is a
 full filesystem capture, restore the data directory before starting Hermes.
+- Restore to the exact host path or named volume recorded in the manifest.
+- For a named-volume deployment, the runbook must create or identify the
+  target volume, mount it at `/opt/data` for restore, and verify its restored
+  contents and UID/GID before starting Hermes.
+- Follow the manifest's standalone startup configuration and immutable image
+reference.
 - Restore each runtime secret from the encrypted snapshot or the independent
 secret source named in the recovery manifest; apply correct file ownership
 and permissions. - Verify `config.yaml`, SQLite integrity and state, cron
@@ -574,6 +754,9 @@ databases, and required deployment files are restored. - Hermes starts
 successfully after restoration. - A basic functional verification
 confirms that expected state is available. - The recovery procedure is
 documented and reproducible.
+Native-import restores must verify importer status and warnings, and roll
+back to the pre-import copy or discard the isolated target if verification
+fails.
 
 ### STORY HERMES-BACKUP-8 --- Validate recovery and operational readiness
 
@@ -582,17 +765,21 @@ As the deployment owner, I want a tested recovery process so that I can
 trust the backups when a real failure occurs.
 
 **Tasks:** - Create a test snapshot. - Verify snapshot integrity. -
-Restore into a separate test directory on a Docker host or a new deployment
-host. - Validate
+Restore from a replacement operator workspace onto a replacement Docker host
+that cannot access the original workspace or production host. Use an
+isolated host path or named volume. - Validate
 ownership/UID/GID, restored secrets, `config.yaml`, SQLite integrity and
 state, scheduled jobs, and cold standalone-container startup. - Record
 recovery duration and missing dependencies. - Correct issues and repeat the
 test.
 
 **Acceptance criteria:** - At least one end-to-end restore test
-succeeds. - The restored Hermes instance starts and can access its
+succeeds on a replacement Docker host without relying on either original
+filesystem. - The restored Hermes instance starts and can access its
 expected data. - The test does not overwrite the production instance. -
-Recovery steps, dependencies, and known limitations are documented.
+Recovery steps, dependencies, measured recovery duration, and known
+limitations are documented. The test verifies ownership and permissions,
+secret precedence, SQLite integrity/state, cron state, and cold startup.
 
 ## 9. Non-Functional Requirements
 
@@ -620,9 +807,8 @@ Recovery steps, dependencies, and known limitations are documented.
 ### Performance
 
 -   Use incremental backups.
--   Avoid unnecessary interruption of Hermes.
--   Prefer Hermes' documented `hermes backup` SQLite-safe capture when
-    supported by the pinned image and its exclusions meet recovery needs.
+-   Compare interruption time and Restic storage/upload behavior for both
+    capture candidates before selecting the canonical format.
 -   Avoid unnecessary copying of large unchanged files.
 
 ### Portability
@@ -682,7 +868,7 @@ implementation.
 The following values must be configurable without modifying application
 code:
 
--   Hugging Face bucket name.
+-   S3-compatible bucket name.
 -   S3-compatible endpoint.
 -   Repository identifier.
 -   Restic repository password.
@@ -723,7 +909,7 @@ operator workspace.
                           decrypted               independently and
                                                   securely
 
-  Hugging Face API or     Backup upload fails     Validate S3-compatible
+  Object-storage API      Backup upload fails     Validate S3-compatible
   storage behavior                                endpoint,
   differs from                                    authentication, and
   assumptions                                     limits before
@@ -742,32 +928,52 @@ operator workspace.
                                                   secret logging
   -----------------------------------------------------------------------
 
-## 14. Open Questions / Decisions Required
+## 14. Implementation Gates
 
-1.  What standalone container startup mechanism and host data path will
-    production use on the VPS?
-2.  Which CI/CD image registry, tag, and immutable digest should be recorded
-    for recovery?
-3.  Which Hugging Face Storage Bucket endpoint and authentication method
-    will be used?
-4.  Where will the Restic password and remote-storage credentials be
-    stored independently of the operator workspace?
-5.  Which VPS scheduler and service manager will run backups independently
-    of the operator workspace?
-6.  What RTO is acceptable for a complete restore?
-7.  Should logs and regenerable caches eventually be excluded to reduce
-    storage usage?
+The following values are not repository facts yet. Resolve and record them
+as implementation gates before production use with real user data; they are
+not permission to leave the recovery design unspecified:
+
+1. Record the production host, actual data source (bind path or named volume),
+   mount target, Docker context/daemon, UID/GID, and standalone service
+   configuration using the discovery procedure in section 2.
+2. Add the CI/CD workflow and record the published immutable image digest,
+   source revision, version tag, and registry access/recovery procedure.
+3. Select one private S3-compatible provider and record/test its endpoint,
+   region/options, auth scope, supported operations, limits, and Restic
+   repository configuration before the section 6 data-use gate.
+4. Record an independent recovery location and retrieval procedure for the
+   Restic password and every remote-storage credential; record separately
+   where each host-level Hermes secret is restored from.
+5. Select a VPS-native scheduler supported by the actual host and verify
+   six-hour UTC operation, reboot catch-up or retry behavior, locking, and
+   status persistence. A systemd timer is the reference option; an equivalent
+   host scheduler is acceptable if it meets the same criteria.
+6. Measure the end-to-end restore duration on a replacement Docker host and
+   record the measured RTO. The deployment owner must record an acceptable
+   RTO target and confirm the measured procedure meets it before operational
+   readiness is declared.
+7. Initial backups include the complete data directory subject only to
+   explicitly reviewed format exclusions; do not exclude logs, caches, or
+   other paths merely to reduce storage before the inventory and restore
+   impact have been reviewed.
 
 ## 15. Definition of Done
 
 The Epic is complete when:
 
 -   [ ] Backup source paths and permissions are validated.
--   [ ] A private Hugging Face Storage Bucket is configured.
+-   [ ] The runbook supports restoring either the recorded bind-mount path or
+    a Docker named volume at `/opt/data`, including ownership verification.
+-   [ ] A private S3-compatible object-storage provider is configured and
+    validated with the selected Restic backend.
 -   [ ] S3 bucket details and Restic access are verified from the VPS before
-    the first production Hermes container startup.
--   [ ] CI/CD builds and publishes the production image, and the standalone
-    container startup is documented and verified on a VPS.
+    production use with real user data. Empty-data deployment validation may
+    happen before this gate.
+-   [ ] A checked-in CI/CD workflow builds and publishes the production image
+    and records the immutable digest, source revision, and version tag.
+-   [ ] The standalone startup configuration uses that immutable image
+    reference and is documented and verified on a VPS without Compose.
 -   [ ] Restic is initialized and client-side encryption is verified.
 -   [ ] All required Hermes data and deployment files are included.
 -   [ ] Every backup exclusion is listed, justified, and accepted with its
@@ -780,7 +986,8 @@ The Epic is complete when:
 -   [ ] Cold-restore testing verifies UID/GID and permissions, secrets,
     `config.yaml`, SQLite data/integrity, scheduled jobs, and standalone
     production startup.
--   [ ] A full restore from a replacement operator workspace onto a Docker host succeeds.
+-   [ ] A full restore from a replacement operator workspace onto a replacement
+    Docker host succeeds without access to the original workspace or VPS.
 -   [ ] The restore procedure matches the selected payload format (`hermes
     import` for a Hermes archive, or documented filesystem restore for a full
     data-directory capture).
@@ -793,7 +1000,7 @@ The Epic is complete when:
 ## 16. Implementation Notes
 
 This specification describes the target behavior and architecture. It
-does not assume that Hugging Face Storage Buckets have already been
+does not assume that any S3-compatible provider has already been
 validated with the selected Restic backend.
 
 The first implementation milestone must validate the filesystem path and
