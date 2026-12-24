@@ -25,9 +25,19 @@ jarvis/hermes-docker/
 
 ## Requirements
 
-`make` must be installed. It is not part of the Docker install — add it with
-your package manager (`apt-get install make`, `dnf install make`,
-`brew install make`).
+The deployment requires Docker Engine with the `docker compose` plugin and
+`make`. Install Make with your package manager (`apt-get install make`,
+`dnf install make`, `brew install make`).
+
+Restic-backed remote backups also require the `restic` CLI and a host cron
+service managed by systemd (`cron.service` or `crond.service`). On Debian or
+Ubuntu, install them with `sudo apt-get install restic cron`; on Fedora or
+RHEL, use `sudo dnf install restic cronie`. The cron daemon must be available
+when `make init` bootstraps a new Restic repository or `make restore-restic`
+completes a restore. Those flows install a ten-minute schedule in
+`/etc/cron.d/hermes` and enable the cron service. A cron executable without a
+systemd service that `systemctl` can manage is not sufficient for the
+automated setup.
 
 ---
 
@@ -314,6 +324,29 @@ state — sessions, memories, skills, configuration — so a plain restore is en
 tar -xzf backups/hermes-data-20261211T120000Z.tar.gz -C ./data
 ```
 
+For encrypted remote backups, install Restic and cron as described in
+[Requirements](#requirements), then create `.env.restic` from
+[`.env.restic.example`](.env.restic.example). Set the S3-compatible repository,
+Restic password, access keys, region, and backend options for your provider.
+Keep the file owned by the user running the scripts and mode `0600`:
+
+```bash
+cp .env.restic.example .env.restic
+sudo chown root:root .env.restic
+chmod 0600 .env.restic
+sudoedit .env.restic
+```
+
+When `.env.restic` is present, `make init` checks the repository. On an empty
+repository it starts Hermes, makes the first encrypted snapshot, and installs
+the ten-minute backup schedule. If Hermes snapshots already exist, it restores
+the latest one. Use `make backup-restic` for a manual snapshot,
+`make restore-restic` to restore the latest snapshot, and `make prune-restic`
+to apply retention. The restore command also installs the cron schedule and
+applies retention after the gateway is healthy. `/root/hermes-backup.env` is
+the default fallback when `.env.restic` is absent; set `RESTIC_ENV_FILE` to use
+another protected config path.
+
 ---
 
 ## Security notes
@@ -360,6 +393,9 @@ make shell         # shell as the hermes user
 make shell-root    # shell as root (debugging)
 make setup         # interactive wizard (stops the gateway first)
 make backup        # snapshot ./data
+make backup-restic # encrypted remote snapshot (requires Restic config)
+make restore-restic # restore the latest encrypted snapshot
+make prune-restic  # apply remote snapshot retention
 make versions      # available release tags
 make update        # pull + rebuild + restart
 make render        # re-render config.yaml (keeps a backup)
