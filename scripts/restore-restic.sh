@@ -176,6 +176,43 @@ if active != expected:
 PY
 }
 
+rollback_cron_resumes() {
+    local active_ids job_id rollback_failed=0
+    active_ids=$(python3 - "$CRON_JOBS_FILE" <<'PY'
+import json
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+if not path.exists():
+    raise SystemExit(0)
+data = json.loads(path.read_text(encoding="utf-8-sig"))
+jobs = data.get("jobs", []) if isinstance(data, dict) else data
+if not isinstance(jobs, list):
+    raise SystemExit("Hermes cron store has an unexpected format")
+for job in jobs:
+    if not isinstance(job, dict):
+        continue
+    state = str(job.get("state", "")).lower()
+    if job.get("id") and job.get("enabled", True) and state not in {"paused", "completed"}:
+        print(job["id"])
+PY
+) || return 1
+
+    while IFS= read -r job_id; do
+        [[ -n "$job_id" ]] || continue
+        if ! run_hermes cron pause "$job_id" >"$CRON_ACTION_LOG" 2>&1; then
+            cat "$CRON_ACTION_LOG" >&2
+            rollback_failed=1
+        fi
+    done <<< "$active_ids"
+
+    if ! verify_saved_cron_state /dev/null; then
+        rollback_failed=1
+    fi
+    return "$rollback_failed"
+}
+
 echo "Importing snapshot $snapshot_id into HERMES_DATA_DIR."
 IMPORT_LOG=$(mktemp /run/hermes-import.XXXXXX)
 if run_import --force /restic-restore/hermes-backup.zip >"$IMPORT_LOG" 2>&1; then
@@ -235,13 +272,19 @@ while IFS= read -r job_id; do
     [[ -n "$job_id" ]] || continue
     if ! run_hermes cron resume "$job_id" >"$CRON_ACTION_LOG" 2>&1; then
         cat "$CRON_ACTION_LOG" >&2
-        echo "Could not restore the saved enabled state for cron job $job_id." >&2
+        echo "Could not restore the saved enabled state for cron job $job_id; pausing any jobs already resumed." >&2
+        if ! rollback_cron_resumes; then
+            echo "Could not return all restored jobs to paused state. Inspect Hermes cron state before retrying restore." >&2
+        fi
         exit 1
     fi
     cat "$CRON_ACTION_LOG"
 done < "$RESTORED_CRON_STATE"
 if ! verify_saved_cron_state "$RESTORED_CRON_STATE"; then
-    echo "Restored cron state does not match the saved job states; refusing gateway startup." >&2
+    echo "Restored cron state does not match the saved job states; pausing active jobs before refusing gateway startup." >&2
+    if ! rollback_cron_resumes; then
+        echo "Could not return all restored jobs to paused state. Inspect Hermes cron state before retrying restore." >&2
+    fi
     exit 1
 fi
 rm -f "$CRON_ACTION_LOG"

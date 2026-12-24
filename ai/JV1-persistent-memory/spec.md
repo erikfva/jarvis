@@ -114,12 +114,18 @@ with independent copies in a password manager:
 - The project-root `.env` is the existing Compose configuration. It contains
   `HERMES_DATA_DIR`, `HERMES_VERSION`, `HERMES_IMAGE`,
   `COMPOSE_PROJECT_NAME`, provider settings, and deployment secrets. Keep it
-  mode `0600`; `make init` enforces that mode. The Compose service passes this file to Hermes, so do not put
-  Restic credentials in it.
+  mode `0600`; `make init` enforces that mode. The Compose service passes this
+  file to Hermes, so do not put Restic credentials in it.
 - `.env.restic` contains only Restic repository and storage credentials for a
   development Compose workspace. Copy `.env.restic.example`, fill it in, set
-  mode `0600` (also enforced by `make init`), and keep it out of version control. On a VPS, the equivalent
-  file is `/root/hermes-backup.env`, root-owned with mode `0600`.
+  mode `0600` (also enforced by `make init`), and keep it out of version
+  control. On a VPS, the equivalent file is `/root/hermes-backup.env`,
+  root-owned with mode `0600`.
+
+Every backup, restore, prune, and startup script must verify that its Restic
+environment file is owned by the script's user and grants no group or other
+permissions before sourcing it. Reject insecure files even when invoked
+directly, outside `make init`.
 
 Example `.env.restic` or `/root/hermes-backup.env`:
 
@@ -230,8 +236,12 @@ the current Compose deployment. It must:
    `hermes cron list --all` in a one-off container and verify the archived
    jobs are paused. Refuse to continue if the command fails or any job is
    active. Resume only the IDs in the saved enabled-job sidecar, then verify
-   that the active job IDs match the saved list. This keeps jobs paused if the
-   memory-provider second import starts a temporary gateway.
+   that the active job IDs match the saved list. If a resume command or state
+   verification fails, pause every currently active restored job and verify
+   that all jobs are paused before exiting. If rollback fails, report that
+   cron state needs manual inspection before another restore attempt. This
+   keeps jobs paused if the memory-provider second import starts a temporary
+   gateway.
 7. Start the wrapper image using the existing Compose service and restored
    `HERMES_DATA_DIR` mount, then remove the staged plaintext ZIP.
 8. After the gateway is healthy, perform read-only checks with

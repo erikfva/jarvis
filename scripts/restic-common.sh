@@ -16,6 +16,24 @@ restic_load_config() {
         return 1
     fi
 
+    local env_uid env_mode
+    env_uid=$(stat -c '%u' -- "$env_file") || {
+        echo "Could not inspect Restic environment file ownership: $env_file" >&2
+        return 1
+    }
+    env_mode=$(stat -c '%a' -- "$env_file") || {
+        echo "Could not inspect Restic environment file permissions: $env_file" >&2
+        return 1
+    }
+    if [[ $env_uid != "$EUID" ]]; then
+        echo "Restic environment file must be owned by the user running the script: $env_file" >&2
+        return 1
+    fi
+    if [[ ! $env_mode =~ ^[0-7]{3,4}$ ]] || (( (8#$env_mode & 077) != 0 )); then
+        echo "Restic environment file must not grant group or other permissions: $env_file" >&2
+        return 1
+    fi
+
     # shellcheck disable=SC1090
     source "$env_file"
     : "${RESTIC_REPOSITORY:?RESTIC_REPOSITORY is required}"
