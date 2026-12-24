@@ -20,18 +20,22 @@ chown root:root "$cron_tmp"
 chmod 0644 "$cron_tmp"
 mv -f "$cron_tmp" "$CRON_FILE"
 
+cron_enabled=0
 if command -v systemctl >/dev/null 2>&1; then
     if systemctl cat cron.service >/dev/null 2>&1; then
-        systemctl enable --now cron.service
+        systemctl enable --now cron.service && cron_enabled=1
     elif systemctl cat crond.service >/dev/null 2>&1; then
-        systemctl enable --now crond.service
+        systemctl enable --now crond.service && cron_enabled=1
+    fi
+fi
+
+if [[ $cron_enabled -eq 0 ]]; then
+    if pgrep -x cron >/dev/null 2>&1 || pgrep -x crond >/dev/null 2>&1; then
+        echo "Cron entry installed; cron daemon is already running outside systemd."
     else
-        echo "Cron entry installed, but no cron.service or crond.service was found." >&2
+        echo "Cron entry installed, but no manageable cron service or running daemon was found." >&2
         exit 1
     fi
-else
-    echo "Cron entry installed, but systemctl is unavailable; enable cron manually." >&2
-    exit 1
 fi
 
 echo "Ten-minute Hermes Restic backup schedule installed."

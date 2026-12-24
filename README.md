@@ -29,15 +29,16 @@ The deployment requires Docker Engine with the `docker compose` plugin and
 `make`. Install Make with your package manager (`apt-get install make`,
 `dnf install make`, `brew install make`).
 
-Restic-backed remote backups also require the `restic` CLI and a host cron
-service managed by systemd (`cron.service` or `crond.service`). On Debian or
+Restic-backed remote backups also require the `restic` CLI and a running host
+cron daemon. On Debian or
 Ubuntu, install them with `sudo apt-get install restic cron`; on Fedora or
 RHEL, use `sudo dnf install restic cronie`. The cron daemon must be available
 when `make init` bootstraps a new Restic repository or `make restore-restic`
 completes a restore. Those flows install a ten-minute schedule in
-`/etc/cron.d/hermes` and enable the cron service. A cron executable without a
-systemd service that `systemctl` can manage is not sufficient for the
-automated setup.
+`/etc/cron.d/hermes` and enable `cron.service` or `crond.service` when
+systemd is managing the host. On a non-systemd host, start the cron daemon
+before running those flows; the installer accepts an already-running `cron`
+or `crond` process. Installing the executable alone is not sufficient.
 
 ---
 
