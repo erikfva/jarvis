@@ -83,7 +83,31 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
 PY
 
 compose=(docker compose -f "$PROJECT_ROOT/docker-compose.yml" --project-directory "$PROJECT_ROOT")
-"${compose[@]}" stop hermes >/dev/null 2>&1 || true
+container_ids=$("${compose[@]}" ps -q hermes) || {
+    echo "Could not inspect the Hermes Compose service; refusing to import while it may be running." >&2
+    exit 1
+}
+while IFS= read -r container_id; do
+    [[ -n "$container_id" ]] || continue
+    state=$(docker inspect --format '{{.State.Status}}' "$container_id") || {
+        echo "Could not inspect Hermes container $container_id; refusing to import." >&2
+        exit 1
+    }
+    if [[ $state == running || $state == restarting || $state == paused ]]; then
+        if ! "${compose[@]}" stop hermes; then
+            echo "Could not stop the Hermes gateway; refusing to import into its data directory." >&2
+            exit 1
+        fi
+        state=$(docker inspect --format '{{.State.Status}}' "$container_id") || {
+            echo "Could not verify Hermes stopped; refusing to import." >&2
+            exit 1
+        }
+    fi
+    if [[ $state != exited && $state != dead && $state != created ]]; then
+        echo "Hermes container is still active (state: $state); refusing to import." >&2
+        exit 1
+    fi
+done <<< "$container_ids"
 
 stop_oneoff() {
     local name=$1 state
