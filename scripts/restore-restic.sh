@@ -15,7 +15,7 @@ else
     HOST_DATA_DIR="$PROJECT_ROOT/${HERMES_DATA_DIR:-./data}"
 fi
 CRON_JOBS_FILE="$HOST_DATA_DIR/cron/jobs.json"
-STAGING_DIR=/root/hermes-restic-restore
+STAGING_DIR=${RESTIC_RESTORE_STAGING_DIR:-/root/hermes-restic-restore}
 STAGED_ARCHIVE="$STAGING_DIR/hermes-backup.zip"
 RESTORED_CRON_STATE="$STAGING_DIR/active-cron-job-ids.txt"
 ARCHIVE_PATH=/root/hermes-restic-staging/hermes-backup.zip
@@ -27,6 +27,14 @@ STATUS_FILE=/root/hermes-restore-status
 [[ -n "${HERMES_DATA_DIR:-}" ]] || { echo "HERMES_DATA_DIR was not exported by Make." >&2; exit 1; }
 
 install -d -m 0700 "$HERMES_DATA_DIR" "$STAGING_DIR"
+stage_uid=${HERMES_UID:-10000}
+stage_gid=${HERMES_GID:-10000}
+[[ $stage_uid =~ ^[0-9]+$ && $stage_gid =~ ^[0-9]+$ ]] || {
+    echo "HERMES_UID and HERMES_GID must be numeric for restore staging permissions." >&2
+    exit 1
+}
+chown "$stage_uid:$stage_gid" "$STAGING_DIR"
+chmod 0700 "$STAGING_DIR"
 rm -f "$STAGED_ARCHIVE"
 IMPORT_LOG=''
 CRON_PREFLIGHT_LOG=''
@@ -51,17 +59,24 @@ trap 'exit 129' HUP
 echo "Checking Restic repository and selecting the latest Hermes snapshot."
 snapshot_json=$(restic_run snapshots --json --tag hermes --host hermes)
 snapshot_id=$(python3 -c '
-import json, sys
+import json, re, sys
 items = json.load(sys.stdin)
 if not items:
     raise SystemExit("No Hermes snapshots found")
 from datetime import datetime
-items.sort(key=lambda item: datetime.fromisoformat(item["time"].replace("Z", "+00:00")).timestamp())
+def snapshot_time(item):
+    value = item["time"].replace("Z", "+00:00")
+    # Restic may emit nanoseconds; datetime.fromisoformat accepts at most six
+    # fractional digits. Truncate excess precision for chronological ordering.
+    value = re.sub(r"(\.\d{6})\d+(?=[+-]\d{2}:\d{2}$)", r"\1", value)
+    return datetime.fromisoformat(value).timestamp()
+items.sort(key=snapshot_time)
 print(items[-1]["id"])
 ' <<< "$snapshot_json")
 [[ -n "$snapshot_id" ]] || { echo "No Hermes snapshot found." >&2; exit 1; }
 
 restic_run dump "$snapshot_id" "$ARCHIVE_PATH" > "$STAGED_ARCHIVE"
+chown "$stage_uid:$stage_gid" "$STAGED_ARCHIVE"
 chmod 0600 "$STAGED_ARCHIVE"
 restic_run dump "$snapshot_id" "$CRON_STATE_PATH" > "$RESTORED_CRON_STATE"
 chmod 0600 "$RESTORED_CRON_STATE"
@@ -214,6 +229,8 @@ PY
 }
 
 echo "Importing snapshot $snapshot_id into HERMES_DATA_DIR."
+echo "Using restore staging directory: $STAGING_DIR"
+[[ -s "$STAGED_ARCHIVE" ]] || { echo "Restored Hermes archive is missing or empty: $STAGED_ARCHIVE" >&2; exit 1; }
 IMPORT_LOG=$(mktemp /run/hermes-import.XXXXXX)
 if run_import --force /restic-restore/hermes-backup.zip >"$IMPORT_LOG" 2>&1; then
     import_status=0

@@ -41,6 +41,11 @@ restic_load_config() {
     : "${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is required}"
     : "${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}"
 
+    # The config file may use plain assignments instead of `export`. Restic
+    # and its S3 backend read these values from the process environment.
+    export RESTIC_REPOSITORY RESTIC_PASSWORD AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+    [[ -v AWS_DEFAULT_REGION ]] && export AWS_DEFAULT_REGION
+
     if ! declare -p RESTIC_BACKEND_ARGS 2>/dev/null | grep -q '^declare -a'; then
         echo "RESTIC_BACKEND_ARGS must be a Bash array in $env_file" >&2
         return 1

@@ -2,6 +2,7 @@
 .env
 .env.local
 .env.restic
+.restic-restore/
 data/
 !data/.gitkeep
 
