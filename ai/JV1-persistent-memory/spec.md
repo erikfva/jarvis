@@ -70,10 +70,16 @@ for whichever service is selected. [Hugging Face storage limits](https://hugging
 Review the pinned Hermes release's `hermes backup` exclusions before relying
 on it. The archive excludes regenerable data and browser profile stores;
 verify that the remaining archive has the memories, conversation history,
-scheduled jobs, and credentials required for this recovery. Use
-`hermes backup --routines-paused` so restored jobs arrive paused while jobs on
-the current VPS continue running. Hermes documents the archive as SQLite
-WAL-safe while the gateway is running. [Hermes backup and import](https://hermesagent.com/docs/reference/cli-commands)
+scheduled jobs, and credentials required for this recovery. Use plain
+`hermes backup` so each job's saved enabled/paused state is preserved. Start a
+replacement gateway only after confirming the old VPS cannot run Hermes; this
+prevents two schedulers from using the same restored jobs. In-flight tasks are
+not automatically resumed. Hermes documents the archive as SQLite WAL-safe
+while the gateway is running. The official Nous Research repository documents
+that the archive contains scheduled jobs, `.env`, and `auth.json`, and that
+`--routines-paused` pauses every runnable job in the restored archive. Avoiding
+that option avoids needing to resume all jobs after every replacement.
+[Official Hermes backup and import reference](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/reference/cli-commands.md), [Hermes backup guide](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/backup-and-transfer.md)
 
 Because the archive is a ZIP, measure Restic storage growth under the ten-minute
 schedule with real unchanged and changing Hermes state before accepting the
@@ -100,6 +106,8 @@ export RESTIC_REPOSITORY="s3:https://S3_ENDPOINT/BUCKET/hermes"
 export RESTIC_PASSWORD="..."
 export AWS_ACCESS_KEY_ID="..."
 export AWS_SECRET_ACCESS_KEY="..."
+# Hugging Face; define the backend options once for all Restic commands.
+RESTIC_BACKEND_ARGS=(-o s3.region=us-east-1 -o s3.bucket-lookup=path)
 ```
 
 Without the Restic password, the encrypted backups cannot be recovered. Do not
@@ -121,19 +129,26 @@ data path and must not hardcode it. The backup staging path must be outside
 The script must:
 
 1. Use `set -euo pipefail` and `umask 077`; source
-   `/root/hermes-backup.env` without tracing. Run through a Make target so the
-   project `.env` values, including `HERMES_DATA_DIR`, are exported.
+   `/root/hermes-backup.env` without tracing. This file also defines the
+   provider-specific Bash array `RESTIC_BACKEND_ARGS` once; the backup, restore,
+   and prune scripts pass `"${RESTIC_BACKEND_ARGS[@]}"` to every Restic
+   invocation. Run through a Make target so project `.env` values, including
+   `HERMES_DATA_DIR`, are exported.
 2. Acquire a nonblocking `flock` so scheduled and manual runs cannot overlap.
-3. Create the Hermes archive with `docker compose exec -T hermes hermes backup --routines-paused`
+3. Create the Hermes archive with `docker compose exec -T hermes hermes backup`
    in a protected container temporary path, then copy it to a fixed host
    staging path outside `HERMES_DATA_DIR`, mode `0600`. The host staging
    directory must be mode `0700`. Address the `hermes` service; do not
    hardcode the container name.
 4. Install cleanup traps **before** creating the archive. Remove both container
-   and host temporary copies on success, failure, or interruption.
+   and host temporary copies on success, script failure, or catchable
+   interruption. A trap cannot run after abrupt VPS deletion or power loss.
 5. Run Restic on both the archive and the project-root `.env`, using tag and
-   host `hermes`. Only after a successful backup, apply the reviewed retention
-   policy and prune.
+   host `hermes`. Do not prune in this ten-minute backup job. Use the selected
+   common `RESTIC_BACKEND_ARGS` on every command. For Hugging Face, define it
+   as `(-o s3.region=us-east-1 -o s3.bucket-lookup=path)`. Set
+   `--retry-lock 20m` on backups so a run waits for restore-time pruning to
+   finish.
 6. Record the UTC last-success time only after the backup command succeeds.
    Return nonzero on failure and log useful status without secret values.
 
@@ -160,8 +175,9 @@ the current Compose deployment. It must:
    staging directory. The Restic-encrypted copy of `.env` is a backup copy, not
    a bootstrap substitute for this prerequisite.
 3. Select the latest snapshot with tag and host `hermes`, then extract the
-   archived ZIP with `restic dump` to the staging directory. Keep the ZIP mode
-   `0600`; never change it to world-readable.
+   archived ZIP with `restic dump` to the staging directory. Pass
+   `"${RESTIC_BACKEND_ARGS[@]}"` to both the snapshot selection and `dump`
+   commands. Keep the ZIP mode `0600`; never change it to world-readable.
 4. Check ZIP integrity before import. Stop the Compose service, then run
    `hermes import --force` in a one-off container from the project wrapper
    image. Override the image entrypoint for this one-off command so s6 does
@@ -177,28 +193,32 @@ the current Compose deployment. It must:
    installed plugin; use the exact second-pass command printed by the pinned
    Hermes version (currently `hermes import --force -- <zipfile>` for the
    default profile). Treat other warnings or failures as fatal. The second
-   pass may initialize provider state; verify the gateway remains stopped
-   before starting the normal Compose service.
-6. Verify that restored scheduled jobs are paused before starting the gateway.
-   The backup command uses `--routines-paused`, which Hermes supports directly
-   on `hermes backup`; the running jobs on the old VPS are unaffected. Keep
-   restored jobs paused until the operator reviews them.
+   pass may start the gateway while loading the newly installed provider.
+   Confirm the old VPS is already stopped, verify the one-off container has
+   exited, and stop any gateway it left running before starting the normal
+   Compose service.
+6. Do not change scheduled-job state during restore. Plain `hermes backup`
+   preserves each job's saved state. Confirm the old VPS is stopped or deleted
+   before any import pass can start a gateway.
 7. Start the wrapper image using the existing Compose service and restored
    `HERMES_DATA_DIR` mount, then remove the staged plaintext ZIP.
-8. Write a secret-free recovery status record with the selected snapshot ID,
-   timestamp, Restic repository verification result, import result, project
-   Git commit, and `HERMES_VERSION`. After the gateway is healthy, run one
-   noninteractive Hermes recovery task using the pinned release's supported
-   one-shot CLI. Give it the status record and ask it to report the recovered
-   snapshot and backup time, verify visible sessions and paused cron jobs, and
-   summarize any interrupted or unknown work for the operator. Do not pass
-   Restic credentials to this task or allow it to change restored data.
+8. After the gateway is healthy, perform read-only checks with
+   `docker compose exec -T hermes hermes cron list --all` and
+   `docker compose exec -T hermes hermes sessions list`. `--all` includes
+   disabled/paused scheduled jobs. Install and enable the ten-minute cron
+   entry, then run `prune-restic`; a prune failure is a warning and must not
+   fail restore or disable cron. Write a secret-free recovery status record
+   with the selected snapshot ID, timestamp, Restic restore result, import
+   result, project Git commit, `HERMES_VERSION`, cron status, and prune result.
+   Do not invoke an agent task for recovery verification: prompt instructions
+   cannot enforce read-only behavior.
 
 The scripts live in the repository's `scripts/` directory. Add Makefile targets
-`backup-restic` and `restore-restic` so they run from the project root with
-`.env` loaded. The restore target builds the wrapper image at the configured
-`HERMES_VERSION` before the one-off import and starts the service only after
-restore checks pass.
+`backup-restic`, `restore-restic`, and `prune-restic` so they run from the
+project root with `.env` loaded. The restore target builds the wrapper image at
+the configured `HERMES_VERSION` before the one-off import, starts the service
+only after restore checks pass, installs the cron file after gateway checks,
+then runs `prune-restic`. A prune failure is a warning and must not fail restore.
 
 The script must never use `chmod 644` on the archive. If the Restic password is
 wrong or repository access fails, it must exit before container startup. Use
@@ -207,13 +227,27 @@ the project `.env`; do not start the upstream image directly.
 
 ### 5.3 Schedule
 
-Install the schedule separately during first-time setup; the restore script
-must not be the only place that installs it. Use a root cron entry such as
-this `/etc/cron.d` entry (replace `/root/jarvis` with the project checkout):
+Install the ten-minute backup schedule during first-time setup and on every
+new VPS. Do not schedule pruning in cron: the VPS may not be running at a fixed
+daily time. The successful restore target runs pruning after restore instead.
+Use a root cron file such as `/etc/cron.d/hermes` (replace `/root/jarvis` with
+the project checkout). Set an explicit PATH because cron's default PATH may
+not include Restic or Make:
 
 ```cron
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 */10 * * * * root cd /root/jarvis && make backup-restic >> /root/backup.log 2>&1
 ```
+
+`prune-restic` must source `/root/hermes-backup.env`, pass the shared
+`RESTIC_BACKEND_ARGS`, and run `restic --retry-lock 20m forget --tag hermes
+--host hermes --keep-last 30 --keep-daily 7 --prune`. It must fail on any
+error and log no secret values. The restore target invokes it after successful
+import, service startup, gateway checks, and cron installation. A prune failure
+must be reported as a warning while restore returns success and leaves cron
+enabled. Restic pruning takes an exclusive
+repository lock, so backup commands use `--retry-lock 20m`.
 
 Verify that cron is enabled after reboot. Check `/root/backup.log`,
 `/root/last-backup`, and `restic snapshots` to confirm operation. Run
@@ -234,11 +268,16 @@ upgrade snapshot is separate from the Restic schedule.
 2. Install Restic and cron, create the private bucket, and configure provider
    lifecycle rules if required. Store Restic credentials separately in
    `/root/hermes-backup.env`, mode `0600`.
-3. Run `make build` for the pinned `HERMES_VERSION`, initialize Restic once,
-   then run `make backup-restic` and confirm a snapshot appears.
-4. Install the ten-minute cron entry and confirm a later snapshot appears.
-5. Test a restore to a separate temporary directory before relying on this
-   procedure for a real VPS replacement.
+3. Run `make build` for the pinned `HERMES_VERSION`. Source
+   `/root/hermes-backup.env`, define `RESTIC_BACKEND_ARGS` for the selected
+   provider, initialize Restic with those same arguments, then run
+   `make backup-restic` and confirm a snapshot appears.
+4. Install the ten-minute cron entry with the explicit PATH above and confirm
+   a later snapshot appears. Pruning runs after a successful restore.
+5. Validate restore on a second VPS after stopping the original Hermes
+   gateway. Do not test against a temporary data directory while the live
+   Compose service is running: restore stops and starts that service with real
+   credentials.
 
 ### Every new VPS
 
@@ -250,28 +289,33 @@ upgrade snapshot is separate from the Restic schedule.
 3. Set `HERMES_DATA_DIR` in the project `.env` to the desired host directory.
    Run `make restore-restic`. It builds the pinned wrapper, verifies and
    restores the backup, then starts the Compose service.
-4. Review restored jobs before allowing them to run. Confirm memories and
-   conversations are present, inspect recent cron runs, and resume interrupted
+4. Confirm restore installed and enabled the ten-minute `/etc/cron.d/hermes`
+   backup entry with the explicit PATH above. Check the restore log for any
+   prune warning.
+5. Run `hermes cron list --all` and `hermes sessions list` through Compose.
+   Confirm memories, conversations, and job states are present; resume interrupted
    interactive work from its saved session if needed. In-flight tasks are not
-   automatically resumed. [Hermes sessions](https://hermesagent.com/docs/user-guide/sessions), [Hermes cron](https://hermesagent.com/docs/user-guide/features/cron)
-5. Confirm the backup status file is updated after the next successful backup.
+   automatically resumed. [Official Hermes CLI reference](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/reference/cli-commands.md)
+6. Confirm the backup status file is updated after the next successful backup.
 
 ## 7. Acceptance criteria
 
 - [ ] The pinned image's backup and import behavior, archive exclusions, and
   any required second import pass are verified.
 - [ ] Restic can initialize, back up, list, dump, restore, forget, and prune
-  against the chosen bucket.
+  against the chosen bucket using its documented endpoint, region, and
+  addressing options. The local Restic test used the configured Hugging Face
+  Storage Bucket endpoint.
 - [ ] A clean VPS restores a test memory, conversation history, skills,
   configuration, credentials, and scheduled jobs.
 - [ ] The restored data directory is accessible to the configured
   `HERMES_UID`/`HERMES_GID`, and the recorded project commit and
   `HERMES_VERSION` rebuild the expected wrapper image.
-- [ ] The backup archive stores scheduled jobs paused; restore keeps them
-  paused until reviewed and never starts Hermes after a failed restore or
-  wrong Restic password.
-- [ ] The restore command runs a one-time Hermes recovery review after startup
-  and reports the selected snapshot and any interrupted or unknown work.
+- [ ] A real scheduled job's saved enabled/paused state survives backup and
+  restore. The old VPS is confirmed stopped before the replacement gateway
+  starts, and a failed restore or wrong Restic password never starts Hermes.
+- [ ] The pinned Hermes CLI supports read-only `hermes cron list --all` and
+  `hermes sessions list` recovery checks; no one-shot agent task is used.
 - [ ] The import one-off uses the configured `HERMES_DATA_DIR` and does not
   start the gateway through the image supervisor.
 - [ ] Script-detected archive/import failures and catchable interruptions
@@ -279,6 +323,9 @@ upgrade snapshot is separate from the Restic schedule.
   traps.
 - [ ] The ten-minute cron schedule creates snapshots and status records; a
   manual backup succeeds.
+- [ ] A successful restore installs and enables the ten-minute cron entry
+  before pruning; prune failure is reported as a warning and does not prevent
+  scheduled backups or make the restore fail.
 - [ ] The selected provider's lifecycle rules do not delete current Restic
   objects and eventually remove obsolete versions when the provider retains
   deleted objects.
@@ -293,7 +340,7 @@ upgrade snapshot is separate from the Restic schedule.
 | Provider retains old object versions after Restic pruning | Configure and test lifecycle expiration for hidden versions |
 | Hermes archive omits needed files | Review exclusions for the pinned version and test restoration |
 | Backup fails without being noticed | Check cron logs, `/root/last-backup`, and Restic snapshots |
-| Restic lock remains after VPS deletion | Run `restic unlock` only after confirming no backup process is active |
+| Restic lock remains after VPS deletion | Inspect repository locks after confirming the old VPS is deleted and no writer is active. Run `restic unlock`; if a fresh lock remains, use `restic unlock --remove-all` only after confirming no other host can access the repository. Verify the exact flag with the installed Restic version. |
 | Restic password is lost | Keep an independent copy in a password manager |
 
 ## 9. Validation record
@@ -302,7 +349,7 @@ upgrade snapshot is separate from the Restic schedule.
 
 | Check | Result | Limits |
 |---|---|---|
-| S3-compatible Restic test using values from the local `.env` | Passed with Restic 0.19.1: initialized an isolated repository prefix, backed up synthetic data, listed and checked the snapshot, restored matching data, then forgot and pruned it. The isolated S3 objects were subsequently deleted and absence verified. | The configured base repository path was not initialized and was left untouched. This test does not validate lifecycle expiration or restore Hermes data from that base path. |
+| Hugging Face Storage Bucket Restic test using local test values from `.env` | Passed with Restic 0.19.1: initialized an isolated repository prefix, backed up synthetic data, listed and checked the snapshot, restored matching data, then forgot and pruned it. The isolated S3 objects were subsequently deleted and absence verified. | `.env` values were used for this local test only. Production scripts use `/root/hermes-backup.env` because Compose passes the project `.env` into Hermes. The configured base repository path was not initialized and was left untouched. This test does not validate lifecycle expiration or restore Hermes data from that base path. The tested endpoint was Hugging Face; the explicit region/path options still need testing in the scripted workflow. |
 | Pinned Hermes wrapper build | Passed: `hermes-agent:v1.0.2` built from this repository's Dockerfile. | Build completed locally; no production service was started. |
-| Hermes backup/import CLI | Passed with synthetic data in isolated Docker volumes: `hermes backup --routines-paused`, ZIP integrity check, and `hermes import --force` using an entrypoint override. | No live sessions, real scheduled jobs, external memory-provider files, or production data were tested. |
-| Recovery workflow end to end | Not yet tested. | A clean VPS test must verify data ownership, actual scheduled-job pause state, memory-provider retry behavior if applicable, service startup, and the one-time recovery task. |
+| Hermes backup/import CLI | Passed with synthetic data in isolated Docker volumes: `hermes backup --routines-paused`, ZIP integrity check, and `hermes import --force` using an entrypoint override. | The flag was only smoke-tested; no real scheduled job was included, so pause-state behavior was not validated. No live sessions, external memory-provider files, OAuth login, or production data were tested. |
+| Recovery workflow end to end | Not yet tested. | A clean VPS test must verify data ownership, a real scheduled job's saved state, OAuth `auth.json` restoration, memory-provider retry behavior if applicable, service startup, prune-at-restore behavior, and read-only cron/session listing checks. |

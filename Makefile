@@ -47,7 +47,8 @@ DATE := $(shell date -u +%Y%m%dT%H%M%SZ)
 
 # ----------------------------------------------------------------------------
 .PHONY: help init build buildx up down restart logs ps shell setup versions \
-        update push save load backup check render configure health clean distclean
+        update push save load backup backup-restic restore-restic prune-restic \
+        check render configure health clean distclean
 
 help: ## Show this help
 	@echo "Hermes Agent — Docker deployment"
@@ -202,6 +203,15 @@ backup: ## Snapshot the data directory to backups/
 	@mkdir -p "$(BACKUP_DIR)"
 	tar -czf "$(BACKUP_DIR)/hermes-data-$(DATE).tar.gz" -C "$(HERMES_DATA_DIR)" .
 	@echo "==> $(BACKUP_DIR)/hermes-data-$(DATE).tar.gz"
+
+backup-restic: ## Create an encrypted Hermes backup in the configured Restic repository
+	@./scripts/backup-restic.sh
+
+restore-restic: build ## Restore Hermes from Restic, start it, install backup cron, then prune
+	@./scripts/restore-restic.sh
+
+prune-restic: ## Apply the Hermes Restic retention policy
+	@./scripts/prune-restic.sh
 
 render: ## Re-render /opt/data/config.yaml from the template (keeps a backup)
 	@echo "==> forcing a re-render; the existing config.yaml is backed up inside the data dir"
