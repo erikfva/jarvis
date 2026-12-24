@@ -114,11 +114,11 @@ with independent copies in a password manager:
 - The project-root `.env` is the existing Compose configuration. It contains
   `HERMES_DATA_DIR`, `HERMES_VERSION`, `HERMES_IMAGE`,
   `COMPOSE_PROJECT_NAME`, provider settings, and deployment secrets. Keep it
-  mode `0600`. The Compose service passes this file to Hermes, so do not put
+  mode `0600`; `make init` enforces that mode. The Compose service passes this file to Hermes, so do not put
   Restic credentials in it.
 - `.env.restic` contains only Restic repository and storage credentials for a
   development Compose workspace. Copy `.env.restic.example`, fill it in, set
-  mode `0600`, and keep it out of version control. On a VPS, the equivalent
+  mode `0600` (also enforced by `make init`), and keep it out of version control. On a VPS, the equivalent
   file is `/root/hermes-backup.env`, root-owned with mode `0600`.
 
 Example `.env.restic` or `/root/hermes-backup.env`:
@@ -205,7 +205,9 @@ the current Compose deployment. It must:
    archived ZIP and `active-cron-job-ids.txt` with `restic dump` to the staging
    directory. Pass `"${RESTIC_BACKEND_ARGS[@]}"` to the snapshot selection and
    both dump commands. Keep both files mode `0600`.
-4. Check ZIP integrity before import. Stop the Compose service, then run
+4. Check ZIP integrity before import. Stop the Compose service and verify its
+   container has stopped; if inspection or stop fails, exit before importing
+   so a gateway cannot modify `HERMES_DATA_DIR` during recovery. Then run
    `hermes import --force` in a one-off container from the project wrapper
    image. Override the image entrypoint for this one-off command so s6 does
    not start the gateway; keep the normal Compose entrypoint unchanged. Ensure

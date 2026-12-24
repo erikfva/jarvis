@@ -64,8 +64,17 @@ init: ## Initialize local settings and restore or bootstrap remote Hermes data w
 	@if [ -f .env ]; then \
 		echo "==> .env already exists; leaving it alone."; \
 	else \
+		umask 077; \
 		cp .env.example .env; \
 		echo "==> created .env from .env.example"; \
+	fi
+	@chmod 0600 .env
+	@if [ -n "$${RESTIC_ENV_FILE:-}" ] && [ -f "$$RESTIC_ENV_FILE" ]; then \
+		chmod 0600 "$$RESTIC_ENV_FILE"; \
+	elif [ -f .env.restic ]; then \
+		chmod 0600 .env.restic; \
+	elif [ -f /root/hermes-backup.env ]; then \
+		chmod 0600 /root/hermes-backup.env; \
 	fi
 	@mkdir -p "$(HERMES_DATA_DIR)" "$(BACKUP_DIR)"
 	@chmod 700 "$(HERMES_DATA_DIR)" "$(BACKUP_DIR)" 2>/dev/null || true

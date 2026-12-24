@@ -70,7 +70,7 @@ PY
 }
 
 enabled_before=$(capture_enabled_cron_ids)
-"${compose[@]}" exec -T hermes hermes backup -o "$CONTAINER_ARCHIVE"
+"${compose[@]}" exec -T hermes hermes backup --routines-paused -o "$CONTAINER_ARCHIVE"
 "${compose[@]}" cp "hermes:$CONTAINER_ARCHIVE" "$HOST_ARCHIVE"
 chmod 0600 "$HOST_ARCHIVE"
 enabled_after=$(capture_enabled_cron_ids)
