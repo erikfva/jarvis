@@ -60,7 +60,7 @@ help: ## Show this help
 	@echo "Current: HERMES_VERSION=$(HERMES_VERSION)  image=$(IMAGE_TAG)"
 	@echo "Data dir: $(HERMES_DATA_DIR)"
 
-init: ## Create .env, the data directory and the generated secrets
+init: ## Initialize local settings and restore or bootstrap remote Hermes data when configured
 	@if [ -f .env ]; then \
 		echo "==> .env already exists; leaving it alone."; \
 	else \
@@ -108,8 +108,17 @@ init: ## Create .env, the data directory and the generated secrets
 		echo "!! openssl not found — set API_SERVER_KEY, HERMES_DASHBOARD_BASIC_AUTH_PASSWORD"; \
 		echo "   and HERMES_DASHBOARD_BASIC_AUTH_SECRET in .env by hand."; \
 	fi
+	@if [ -n "$${RESTIC_ENV_FILE:-}" ] || [ -r .env.restic ] || [ -r /root/hermes-backup.env ]; then \
+		./scripts/init-restic.sh; \
+	else \
+		echo "==> Restic credentials not configured; local initialization is complete."; \
+	fi
 	@echo
-	@echo "Next: edit .env (OPENAI_BASE_URL, OPENAI_API_KEY, HERMES_MODEL), then: make build && make up"
+	@if [ -n "$${RESTIC_ENV_FILE:-}" ] || [ -r .env.restic ] || [ -r /root/hermes-backup.env ]; then \
+		echo "Next: inspect Hermes startup with make logs"; \
+	else \
+		echo "Next: edit .env (OPENAI_BASE_URL, OPENAI_API_KEY, HERMES_MODEL), then: make build && make up"; \
+	fi
 
 check: ## Validate the deployment config before starting
 	@test -f .env || { echo "!! .env missing — run 'make init' first"; exit 1; }

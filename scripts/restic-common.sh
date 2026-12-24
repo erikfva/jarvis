@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 
 restic_load_config() {
-    local env_file=${RESTIC_ENV_FILE:-/root/hermes-backup.env}
+    local env_file=${RESTIC_ENV_FILE:-}
+    if [[ -z "$env_file" ]]; then
+        local root
+        root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+        if [[ -r "$root/.env.restic" ]]; then
+            env_file="$root/.env.restic"
+        else
+            env_file=/root/hermes-backup.env
+        fi
+    fi
     if [[ ! -r "$env_file" ]]; then
         echo "Missing readable Restic environment file: $env_file" >&2
         return 1

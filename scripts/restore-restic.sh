@@ -9,32 +9,39 @@ restic_load_config
 
 PROJECT_ROOT=$(project_root)
 ENV_FILE="$PROJECT_ROOT/.env"
+if [[ ${HERMES_DATA_DIR:-} = /* ]]; then
+    HOST_DATA_DIR=$HERMES_DATA_DIR
+else
+    HOST_DATA_DIR="$PROJECT_ROOT/${HERMES_DATA_DIR:-./data}"
+fi
+CRON_JOBS_FILE="$HOST_DATA_DIR/cron/jobs.json"
 STAGING_DIR=/root/hermes-restic-restore
 STAGED_ARCHIVE="$STAGING_DIR/hermes-backup.zip"
+RESTORED_CRON_STATE="$STAGING_DIR/active-cron-job-ids.txt"
 ARCHIVE_PATH=/root/hermes-restic-staging/hermes-backup.zip
+CRON_STATE_PATH=/root/hermes-restic-staging/active-cron-job-ids.txt
 STATUS_FILE=/root/hermes-restore-status
-CRON_FILE=/etc/cron.d/hermes
 
 [[ $EUID -eq 0 ]] || { echo "Run restore-restic as root." >&2; exit 1; }
 [[ -f "$ENV_FILE" ]] || { echo "Missing project .env: $ENV_FILE" >&2; exit 1; }
 [[ -n "${HERMES_DATA_DIR:-}" ]] || { echo "HERMES_DATA_DIR was not exported by Make." >&2; exit 1; }
 
-if [[ ${HERMES_OLD_VPS_STOPPED:-} != yes ]]; then
-    if [[ ! -t 0 ]]; then
-        echo "Confirm the old VPS is stopped with HERMES_OLD_VPS_STOPPED=yes." >&2
-        exit 1
-    fi
-    answer=''
-    read -r -p "Confirm the old VPS is stopped or deleted by typing STOPPED: " answer
-    [[ $answer == STOPPED ]] || { echo "Restore cancelled." >&2; exit 1; }
-fi
-
 install -d -m 0700 "$HERMES_DATA_DIR" "$STAGING_DIR"
 rm -f "$STAGED_ARCHIVE"
 IMPORT_LOG=''
+CRON_PREFLIGHT_LOG=''
+CRON_ACTION_LOG=''
+ONE_OFF_CONTAINER_NAME=''
 cleanup() {
     rm -f "$STAGED_ARCHIVE"
+    rm -f "$RESTORED_CRON_STATE"
     [[ -z "$IMPORT_LOG" ]] || rm -f "$IMPORT_LOG"
+    [[ -z "$CRON_PREFLIGHT_LOG" ]] || rm -f "$CRON_PREFLIGHT_LOG"
+    [[ -z "$CRON_ACTION_LOG" ]] || rm -f "$CRON_ACTION_LOG"
+    if [[ -n "$ONE_OFF_CONTAINER_NAME" ]]; then
+        docker stop --time 30 "$ONE_OFF_CONTAINER_NAME" >/dev/null 2>&1 || true
+        docker rm -f "$ONE_OFF_CONTAINER_NAME" >/dev/null 2>&1 || true
+    fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -56,6 +63,16 @@ print(items[-1]["id"])
 
 restic_run dump "$snapshot_id" "$ARCHIVE_PATH" > "$STAGED_ARCHIVE"
 chmod 0600 "$STAGED_ARCHIVE"
+restic_run dump "$snapshot_id" "$CRON_STATE_PATH" > "$RESTORED_CRON_STATE"
+chmod 0600 "$RESTORED_CRON_STATE"
+python3 - "$RESTORED_CRON_STATE" <<'PY'
+import re
+import sys
+for line in open(sys.argv[1], encoding="utf-8"):
+    job_id = line.strip()
+    if job_id and not re.fullmatch(r"[A-Za-z0-9_-]+", job_id):
+        raise SystemExit("Backup contains an invalid cron job id")
+PY
 python3 - "$STAGED_ARCHIVE" <<'PY'
 import sys
 import zipfile
@@ -68,34 +85,143 @@ PY
 compose=(docker compose -f "$PROJECT_ROOT/docker-compose.yml" --project-directory "$PROJECT_ROOT")
 "${compose[@]}" stop hermes >/dev/null 2>&1 || true
 
-run_import() {
-    "${compose[@]}" run -T --rm --no-deps \
+stop_oneoff() {
+    local name=$1 state
+    if ! docker inspect "$name" >/dev/null 2>&1; then
+        return 0
+    fi
+    state=$(docker inspect --format '{{.State.Status}}' "$name")
+    if [[ $state == running || $state == restarting || $state == paused ]]; then
+        echo "Stopping temporary Hermes container $name before continuing."
+        docker stop --time 30 "$name" >/dev/null 2>&1 || true
+    fi
+    state=$(docker inspect --format '{{.State.Status}}' "$name")
+    if [[ $state != exited && $state != dead && $state != created ]]; then
+        echo "Temporary Hermes container $name did not exit (state: $state)." >&2
+        return 1
+    fi
+    docker rm "$name" >/dev/null
+}
+
+run_hermes() {
+    local container_name status=0
+    container_name="hermes-restore-$$_${RANDOM}"
+    ONE_OFF_CONTAINER_NAME=$container_name
+    timeout --foreground 30m "${compose[@]}" run -T --name "$container_name" --no-deps \
         -v "$STAGING_DIR:/restic-restore:ro" \
         -e HERMES_HOME=/opt/data \
-        --entrypoint hermes hermes import "$@"
+        --entrypoint hermes hermes "$@" || status=$?
+    if ! stop_oneoff "$container_name"; then
+        return 125
+    fi
+    ONE_OFF_CONTAINER_NAME=''
+    return "$status"
+}
+run_import() { run_hermes import "$@"; }
+
+verify_saved_cron_state() {
+    local expected_file=$1
+    python3 - "$CRON_JOBS_FILE" "$expected_file" <<'PY'
+import json
+import pathlib
+import sys
+
+jobs_path = pathlib.Path(sys.argv[1])
+expected_path = pathlib.Path(sys.argv[2])
+expected = {line.strip() for line in expected_path.read_text().splitlines() if line.strip()}
+if jobs_path.exists():
+    data = json.loads(jobs_path.read_text(encoding="utf-8-sig"))
+    jobs = data.get("jobs", []) if isinstance(data, dict) else data
+else:
+    jobs = []
+if not isinstance(jobs, list):
+    raise SystemExit("Hermes cron store has an unexpected format")
+active = {
+    str(job["id"])
+    for job in jobs
+    if isinstance(job, dict)
+    and job.get("id")
+    and job.get("enabled", True)
+    and str(job.get("state", "")).lower() not in {"paused", "completed"}
+}
+if active != expected:
+    print("Restored active cron job ids do not match the backup state.", file=sys.stderr)
+    print(f"Expected: {sorted(expected)}", file=sys.stderr)
+    print(f"Found: {sorted(active)}", file=sys.stderr)
+    raise SystemExit(1)
+PY
 }
 
 echo "Importing snapshot $snapshot_id into HERMES_DATA_DIR."
 IMPORT_LOG=$(mktemp /run/hermes-import.XXXXXX)
 if run_import --force /restic-restore/hermes-backup.zip >"$IMPORT_LOG" 2>&1; then
-    cat "$IMPORT_LOG"
+    import_status=0
 else
-    cat "$IMPORT_LOG" >&2
-    if grep -Fq 'hermes import --force --' "$IMPORT_LOG"; then
-        echo "Hermes requested a memory-provider second pass; retrying its documented form."
-        if ! run_import --force -- /restic-restore/hermes-backup.zip >"$IMPORT_LOG" 2>&1; then
-            cat "$IMPORT_LOG" >&2
-            echo "Hermes second-pass import failed." >&2
-            exit 1
-        fi
-        cat "$IMPORT_LOG"
+    import_status=$?
+fi
+cat "$IMPORT_LOG"
+if [[ $import_status -eq 124 ]]; then
+    echo "Hermes import exceeded the 30-minute limit; temporary container was stopped." >&2
+    exit 1
+fi
+
+# Hermes can request the second memory-provider pass while exiting with status
+# zero. The printed retry instruction, not the first process status, decides.
+if grep -Fq 'hermes import --force --' "$IMPORT_LOG"; then
+    echo "Hermes requested a memory-provider second pass; retrying its documented form."
+    if run_import --force -- /restic-restore/hermes-backup.zip >"$IMPORT_LOG" 2>&1; then
+        import_status=0
     else
-        echo "Hermes import failed. Inspect the output and archive before retrying." >&2
+        import_status=$?
+    fi
+    cat "$IMPORT_LOG"
+    if [[ $import_status -eq 124 ]]; then
+        echo "Hermes second-pass import exceeded the 30-minute limit; temporary container was stopped." >&2
+        exit 1
+    fi
+    if grep -Fq 'hermes import --force --' "$IMPORT_LOG"; then
+        echo "Hermes still requests another import pass; refusing to start the gateway." >&2
         exit 1
     fi
 fi
+if [[ $import_status -ne 0 ]]; then
+    echo "Hermes import failed. Inspect the output and archive before retrying." >&2
+    exit 1
+fi
 rm -f "$IMPORT_LOG"
 IMPORT_LOG=''
+
+echo "Inspecting all restored cron jobs before starting the gateway."
+CRON_PREFLIGHT_LOG=$(mktemp /run/hermes-cron-preflight.XXXXXX)
+if ! run_hermes cron list --all >"$CRON_PREFLIGHT_LOG" 2>&1; then
+    cat "$CRON_PREFLIGHT_LOG" >&2
+    echo "Could not inspect restored cron state; refusing gateway startup." >&2
+    exit 1
+fi
+cat "$CRON_PREFLIGHT_LOG"
+if grep -Eqi '\[active\]' "$CRON_PREFLIGHT_LOG"; then
+    echo "Archive unexpectedly contains active cron jobs; refusing gateway startup." >&2
+    exit 1
+fi
+rm -f "$CRON_PREFLIGHT_LOG"
+CRON_PREFLIGHT_LOG=''
+
+CRON_ACTION_LOG=$(mktemp /run/hermes-cron-actions.XXXXXX)
+while IFS= read -r job_id; do
+    [[ -n "$job_id" ]] || continue
+    if ! run_hermes cron resume "$job_id" >"$CRON_ACTION_LOG" 2>&1; then
+        cat "$CRON_ACTION_LOG" >&2
+        echo "Could not restore the saved enabled state for cron job $job_id." >&2
+        exit 1
+    fi
+    cat "$CRON_ACTION_LOG"
+done < "$RESTORED_CRON_STATE"
+if ! verify_saved_cron_state "$RESTORED_CRON_STATE"; then
+    echo "Restored cron state does not match the saved job states; refusing gateway startup." >&2
+    exit 1
+fi
+rm -f "$CRON_ACTION_LOG"
+CRON_ACTION_LOG=''
 
 "${compose[@]}" up -d hermes
 container_id=$("${compose[@]}" ps -q hermes)
@@ -121,32 +247,7 @@ done
 project_commit=$(git -C "$PROJECT_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)
 hermes_version=${HERMES_VERSION:-unknown}
 
-cron_tmp=$(mktemp /etc/cron.d/hermes.XXXXXX)
-printf -v project_quoted '%q' "$PROJECT_ROOT"
-make_path=$(command -v make)
-printf -v make_quoted '%q' "$make_path"
-cat > "$cron_tmp" <<EOF
-SHELL=/bin/bash
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-*/10 * * * * root cd $project_quoted && $make_quoted backup-restic >> /root/backup.log 2>&1
-EOF
-chown root:root "$cron_tmp"
-chmod 0644 "$cron_tmp"
-mv -f "$cron_tmp" "$CRON_FILE"
-
-if command -v systemctl >/dev/null 2>&1; then
-    if systemctl cat cron.service >/dev/null 2>&1; then
-        systemctl enable --now cron.service
-    elif systemctl cat crond.service >/dev/null 2>&1; then
-        systemctl enable --now crond.service
-    else
-        echo "Cron entry installed, but no cron.service or crond.service was found." >&2
-        exit 1
-    fi
-else
-    echo "Cron entry installed, but systemctl is unavailable; enable cron manually." >&2
-    exit 1
-fi
+"$SCRIPT_DIR/install-backup-cron.sh"
 
 prune_result=success
 if ! make -C "$PROJECT_ROOT" prune-restic >> /root/backup.log 2>&1; then
