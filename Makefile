@@ -47,7 +47,8 @@ DATE := $(shell date -u +%Y%m%dT%H%M%SZ)
 
 # ----------------------------------------------------------------------------
 .PHONY: help init build buildx up down restart logs ps shell setup versions \
-        update push save load backup check render configure health clean distclean
+        update push save load backup backup-restic restore-restic prune-restic \
+        check render configure health clean distclean
 
 help: ## Show this help
 	@echo "Hermes Agent — Docker deployment"
@@ -59,12 +60,27 @@ help: ## Show this help
 	@echo "Current: HERMES_VERSION=$(HERMES_VERSION)  image=$(IMAGE_TAG)"
 	@echo "Data dir: $(HERMES_DATA_DIR)"
 
-init: ## Create .env, the data directory and the generated secrets
+init: ## Initialize local settings and restore or bootstrap remote Hermes data when configured
 	@if [ -f .env ]; then \
 		echo "==> .env already exists; leaving it alone."; \
 	else \
+		umask 077; \
 		cp .env.example .env; \
 		echo "==> created .env from .env.example"; \
+	fi
+	@chmod 0600 .env
+	@if [ -n "$${RESTIC_ENV_FILE:-}" ] && [ -f "$$RESTIC_ENV_FILE" ]; then \
+		RESTIC_CONFIG_FILE="$$RESTIC_ENV_FILE"; \
+	elif [ -f .env.restic ]; then \
+		RESTIC_CONFIG_FILE=.env.restic; \
+	elif [ -f /root/hermes-backup.env ]; then \
+		RESTIC_CONFIG_FILE=/root/hermes-backup.env; \
+	else \
+		RESTIC_CONFIG_FILE=; \
+	fi; \
+	if [ -n "$$RESTIC_CONFIG_FILE" ]; then \
+		if [ "$$(id -u)" -eq 0 ]; then chmod 0600 "$$RESTIC_CONFIG_FILE"; \
+		else sudo chmod 0600 "$$RESTIC_CONFIG_FILE"; fi; \
 	fi
 	@mkdir -p "$(HERMES_DATA_DIR)" "$(BACKUP_DIR)"
 	@chmod 700 "$(HERMES_DATA_DIR)" "$(BACKUP_DIR)" 2>/dev/null || true
@@ -107,8 +123,21 @@ init: ## Create .env, the data directory and the generated secrets
 		echo "!! openssl not found — set API_SERVER_KEY, HERMES_DASHBOARD_BASIC_AUTH_PASSWORD"; \
 		echo "   and HERMES_DASHBOARD_BASIC_AUTH_SECRET in .env by hand."; \
 	fi
+	@if [ -n "$${RESTIC_ENV_FILE:-}" ] || [ -f .env.restic ] || [ -f /root/hermes-backup.env ]; then \
+		if [ "$$(id -u)" -eq 0 ]; then \
+			./scripts/init-restic.sh; \
+		else \
+			sudo env HERMES_DATA_DIR="$(HERMES_DATA_DIR)" HERMES_UID="$(HERMES_UID)" HERMES_GID="$(HERMES_GID)" RESTIC_ENV_FILE="$${RESTIC_ENV_FILE:-}" ./scripts/init-restic.sh; \
+		fi; \
+	else \
+		echo "==> Restic credentials not configured; local initialization is complete."; \
+	fi
 	@echo
-	@echo "Next: edit .env (OPENAI_BASE_URL, OPENAI_API_KEY, HERMES_MODEL), then: make build && make up"
+	@if [ -n "$${RESTIC_ENV_FILE:-}" ] || [ -f .env.restic ] || [ -f /root/hermes-backup.env ]; then \
+		echo "Next: inspect Hermes startup with make logs"; \
+	else \
+		echo "Next: edit .env (OPENAI_BASE_URL, OPENAI_API_KEY, HERMES_MODEL), then: make build && make up"; \
+	fi
 
 check: ## Validate the deployment config before starting
 	@test -f .env || { echo "!! .env missing — run 'make init' first"; exit 1; }
@@ -202,6 +231,27 @@ backup: ## Snapshot the data directory to backups/
 	@mkdir -p "$(BACKUP_DIR)"
 	tar -czf "$(BACKUP_DIR)/hermes-data-$(DATE).tar.gz" -C "$(HERMES_DATA_DIR)" .
 	@echo "==> $(BACKUP_DIR)/hermes-data-$(DATE).tar.gz"
+
+backup-restic: ## Create an encrypted Hermes backup in the configured Restic repository
+	@if [ "$$(id -u)" -eq 0 ]; then \
+		./scripts/backup-restic.sh; \
+	else \
+		sudo env HERMES_DATA_DIR="$(HERMES_DATA_DIR)" HERMES_UID="$(HERMES_UID)" HERMES_GID="$(HERMES_GID)" RESTIC_ENV_FILE="$${RESTIC_ENV_FILE:-}" ./scripts/backup-restic.sh; \
+	fi
+
+restore-restic: build ## Restore Hermes from Restic, start it, install backup cron, then prune
+	@if [ "$$(id -u)" -eq 0 ]; then \
+		./scripts/restore-restic.sh; \
+	else \
+		sudo env HERMES_DATA_DIR="$(HERMES_DATA_DIR)" HERMES_UID="$(HERMES_UID)" HERMES_GID="$(HERMES_GID)" RESTIC_ENV_FILE="$${RESTIC_ENV_FILE:-}" ./scripts/restore-restic.sh; \
+	fi
+
+prune-restic: ## Apply the Hermes Restic retention policy
+	@if [ "$$(id -u)" -eq 0 ]; then \
+		./scripts/prune-restic.sh; \
+	else \
+		sudo env RESTIC_ENV_FILE="$${RESTIC_ENV_FILE:-}" ./scripts/prune-restic.sh; \
+	fi
 
 render: ## Re-render /opt/data/config.yaml from the template (keeps a backup)
 	@echo "==> forcing a re-render; the existing config.yaml is backed up inside the data dir"
