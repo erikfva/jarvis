@@ -70,11 +70,17 @@ init: ## Initialize local settings and restore or bootstrap remote Hermes data w
 	fi
 	@chmod 0600 .env
 	@if [ -n "$${RESTIC_ENV_FILE:-}" ] && [ -f "$$RESTIC_ENV_FILE" ]; then \
-		chmod 0600 "$$RESTIC_ENV_FILE"; \
+		RESTIC_CONFIG_FILE="$$RESTIC_ENV_FILE"; \
 	elif [ -f .env.restic ]; then \
-		chmod 0600 .env.restic; \
+		RESTIC_CONFIG_FILE=.env.restic; \
 	elif [ -f /root/hermes-backup.env ]; then \
-		chmod 0600 /root/hermes-backup.env; \
+		RESTIC_CONFIG_FILE=/root/hermes-backup.env; \
+	else \
+		RESTIC_CONFIG_FILE=; \
+	fi; \
+	if [ -n "$$RESTIC_CONFIG_FILE" ]; then \
+		if [ "$$(id -u)" -eq 0 ]; then chmod 0600 "$$RESTIC_CONFIG_FILE"; \
+		else sudo chmod 0600 "$$RESTIC_CONFIG_FILE"; fi; \
 	fi
 	@mkdir -p "$(HERMES_DATA_DIR)" "$(BACKUP_DIR)"
 	@chmod 700 "$(HERMES_DATA_DIR)" "$(BACKUP_DIR)" 2>/dev/null || true
@@ -117,13 +123,17 @@ init: ## Initialize local settings and restore or bootstrap remote Hermes data w
 		echo "!! openssl not found — set API_SERVER_KEY, HERMES_DASHBOARD_BASIC_AUTH_PASSWORD"; \
 		echo "   and HERMES_DASHBOARD_BASIC_AUTH_SECRET in .env by hand."; \
 	fi
-	@if [ -n "$${RESTIC_ENV_FILE:-}" ] || [ -r .env.restic ] || [ -r /root/hermes-backup.env ]; then \
-		./scripts/init-restic.sh; \
+	@if [ -n "$${RESTIC_ENV_FILE:-}" ] || [ -f .env.restic ] || [ -f /root/hermes-backup.env ]; then \
+		if [ "$$(id -u)" -eq 0 ]; then \
+			./scripts/init-restic.sh; \
+		else \
+			sudo env HERMES_DATA_DIR="$(HERMES_DATA_DIR)" HERMES_UID="$(HERMES_UID)" HERMES_GID="$(HERMES_GID)" RESTIC_ENV_FILE="$${RESTIC_ENV_FILE:-}" ./scripts/init-restic.sh; \
+		fi; \
 	else \
 		echo "==> Restic credentials not configured; local initialization is complete."; \
 	fi
 	@echo
-	@if [ -n "$${RESTIC_ENV_FILE:-}" ] || [ -r .env.restic ] || [ -r /root/hermes-backup.env ]; then \
+	@if [ -n "$${RESTIC_ENV_FILE:-}" ] || [ -f .env.restic ] || [ -f /root/hermes-backup.env ]; then \
 		echo "Next: inspect Hermes startup with make logs"; \
 	else \
 		echo "Next: edit .env (OPENAI_BASE_URL, OPENAI_API_KEY, HERMES_MODEL), then: make build && make up"; \
@@ -223,13 +233,25 @@ backup: ## Snapshot the data directory to backups/
 	@echo "==> $(BACKUP_DIR)/hermes-data-$(DATE).tar.gz"
 
 backup-restic: ## Create an encrypted Hermes backup in the configured Restic repository
-	@./scripts/backup-restic.sh
+	@if [ "$$(id -u)" -eq 0 ]; then \
+		./scripts/backup-restic.sh; \
+	else \
+		sudo env HERMES_DATA_DIR="$(HERMES_DATA_DIR)" HERMES_UID="$(HERMES_UID)" HERMES_GID="$(HERMES_GID)" RESTIC_ENV_FILE="$${RESTIC_ENV_FILE:-}" ./scripts/backup-restic.sh; \
+	fi
 
 restore-restic: build ## Restore Hermes from Restic, start it, install backup cron, then prune
-	@./scripts/restore-restic.sh
+	@if [ "$$(id -u)" -eq 0 ]; then \
+		./scripts/restore-restic.sh; \
+	else \
+		sudo env HERMES_DATA_DIR="$(HERMES_DATA_DIR)" HERMES_UID="$(HERMES_UID)" HERMES_GID="$(HERMES_GID)" RESTIC_ENV_FILE="$${RESTIC_ENV_FILE:-}" ./scripts/restore-restic.sh; \
+	fi
 
 prune-restic: ## Apply the Hermes Restic retention policy
-	@./scripts/prune-restic.sh
+	@if [ "$$(id -u)" -eq 0 ]; then \
+		./scripts/prune-restic.sh; \
+	else \
+		sudo env RESTIC_ENV_FILE="$${RESTIC_ENV_FILE:-}" ./scripts/prune-restic.sh; \
+	fi
 
 render: ## Re-render /opt/data/config.yaml from the template (keeps a backup)
 	@echo "==> forcing a re-render; the existing config.yaml is backed up inside the data dir"

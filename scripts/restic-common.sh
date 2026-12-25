@@ -25,8 +25,8 @@ restic_load_config() {
         echo "Could not inspect Restic environment file permissions: $env_file" >&2
         return 1
     }
-    if [[ $env_uid != "$EUID" ]]; then
-        echo "Restic environment file must be owned by the user running the script: $env_file" >&2
+    if [[ $env_uid != "$EUID" && $EUID -ne 0 ]]; then
+        echo "Restic environment file must be owned by the caller or root: $env_file" >&2
         return 1
     fi
     if [[ ! $env_mode =~ ^[0-7]{3,4}$ ]] || (( (8#$env_mode & 077) != 0 )); then

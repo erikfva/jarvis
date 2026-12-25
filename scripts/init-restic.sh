@@ -10,6 +10,19 @@ restic_load_config
 PROJECT_ROOT=$(project_root)
 make_path=$(command -v make)
 
+restic_version=$(restic version | awk 'NR == 1 { print $2 }')
+if [[ $restic_version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+    restic_major=${BASH_REMATCH[1]}
+    restic_minor=${BASH_REMATCH[2]}
+    if (( restic_major == 0 && restic_minor < 14 )); then
+        echo "Restic $restic_version is too old for repository format v2; version 0.14.0 or newer is required. Upgrade Restic and rerun make init." >&2
+        exit 1
+    fi
+else
+    echo "Could not determine the installed Restic version: $restic_version" >&2
+    exit 1
+fi
+
 echo "Checking the configured Restic repository for Hermes data."
 if restic_run cat config >/dev/null 2>&1; then
     repository_exists=1

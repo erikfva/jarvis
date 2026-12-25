@@ -29,10 +29,31 @@ The deployment requires Docker Engine with the `docker compose` plugin and
 `make`. Install Make with your package manager (`apt-get install make`,
 `dnf install make`, `brew install make`).
 
-Restic-backed remote backups also require the `restic` CLI and a running host
-cron daemon. On Debian or
-Ubuntu, install them with `sudo apt-get install restic cron`; on Fedora or
-RHEL, use `sudo dnf install restic cronie`. The cron daemon must be available
+Restic-backed remote backups require Restic **0.14.0 or newer** and a running
+host cron daemon. Repository format v2, used by this setup, cannot be opened by
+older Restic versions. On Debian or Ubuntu, install Restic and cron with
+`sudo apt-get install restic cron`; on Fedora or RHEL, use
+`sudo dnf install restic cronie`. Then verify the version:
+
+```bash
+restic version
+```
+
+If that reports a version older than 0.14.0, update to the current official
+binary with:
+
+```bash
+sudo restic self-update --output /usr/local/bin/restic
+hash -r
+restic version
+```
+
+The official `self-update` command verifies the release signature. If your
+package build does not include `self-update`, install a current binary from the
+[official Restic releases](https://github.com/restic/restic/releases). Ensure
+`/usr/local/bin/restic` is the version used by both your shell and cron.
+
+The cron daemon must be available
 when `make init` bootstraps a new Restic repository or `make restore-restic`
 completes a restore. Those flows install a ten-minute schedule in
 `/etc/cron.d/hermes` and enable `cron.service` or `crond.service` when
@@ -334,7 +355,7 @@ Keep the file owned by the user running the scripts and mode `0600`:
 ```bash
 cp .env.restic.example .env.restic
 sudo chown root:root .env.restic
-chmod 0600 .env.restic
+sudo chmod 0600 .env.restic
 sudoedit .env.restic
 ```
 
@@ -346,7 +367,8 @@ the latest one. Use `make backup-restic` for a manual snapshot,
 to apply retention. The restore command also installs the cron schedule and
 applies retention after the gateway is healthy. `/root/hermes-backup.env` is
 the default fallback when `.env.restic` is absent; set `RESTIC_ENV_FILE` to use
-another protected config path.
+another protected config path. Run these `make` commands as the deployment
+user; they use `sudo` for the Restic and cron steps that need root access.
 
 ---
 

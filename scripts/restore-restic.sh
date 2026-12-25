@@ -15,7 +15,7 @@ else
     HOST_DATA_DIR="$PROJECT_ROOT/${HERMES_DATA_DIR:-./data}"
 fi
 CRON_JOBS_FILE="$HOST_DATA_DIR/cron/jobs.json"
-STAGING_DIR=${RESTIC_RESTORE_STAGING_DIR:-/root/hermes-restic-restore}
+STAGING_DIR=${RESTIC_RESTORE_STAGING_DIR:-$HOST_DATA_DIR/.restic-restore}
 STAGED_ARCHIVE="$STAGING_DIR/hermes-backup.zip"
 RESTORED_CRON_STATE="$STAGING_DIR/active-cron-job-ids.txt"
 ARCHIVE_PATH=/root/hermes-restic-staging/hermes-backup.zip
