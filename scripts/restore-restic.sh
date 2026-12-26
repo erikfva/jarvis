@@ -35,6 +35,11 @@ stage_gid=${HERMES_GID:-10000}
 }
 chown "$stage_uid:$stage_gid" "$STAGING_DIR"
 chmod 0700 "$STAGING_DIR"
+# The one-off Hermes CLI below overrides the image entrypoint, so the normal
+# s6 boot hook that fixes /opt/data ownership does not run. Prepare the mounted
+# state tree for the hermes user before invoking import or cron commands.
+chown -R "$stage_uid:$stage_gid" "$HOST_DATA_DIR"
+chmod 0700 "$HOST_DATA_DIR"
 rm -f "$STAGED_ARCHIVE"
 IMPORT_LOG=''
 CRON_PREFLIGHT_LOG=''
