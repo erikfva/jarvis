@@ -61,6 +61,7 @@ help: ## Show this help
 	@echo "Data dir: $(HERMES_DATA_DIR)"
 
 init: ## Initialize local settings and restore or bootstrap remote Hermes data when configured
+	@./scripts/ensure-restic-deps.sh
 	@if [ -f .env ]; then \
 		echo "==> .env already exists; leaving it alone."; \
 	else \

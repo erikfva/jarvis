@@ -29,11 +29,14 @@ The deployment requires Docker Engine with the `docker compose` plugin and
 `make`. Install Make with your package manager (`apt-get install make`,
 `dnf install make`, `brew install make`).
 
-Restic-backed remote backups require Restic **0.14.0 or newer** and a running
-host cron daemon. Repository format v2, used by this setup, cannot be opened by
-older Restic versions. On Debian or Ubuntu, install Restic and cron with
-`sudo apt-get install restic cron`; on Fedora or RHEL, use
-`sudo dnf install restic cronie`. Then verify the version:
+Restic-backed remote backups require Restic **0.14.0 or newer** and a cron
+daemon. Repository format v2, used by this setup, cannot be opened by older
+Restic versions. When a Restic credentials file is configured, `make init`
+checks that Restic and cron are installed. If either is missing on Debian or
+Ubuntu, it runs `apt-get update` and installs the missing package(s) (`restic`
+and/or `cron`), using `sudo` when needed. On Fedora or RHEL, install missing
+packages manually with `sudo dnf install restic cronie`. Then verify the
+Restic version:
 
 ```bash
 restic version
@@ -53,13 +56,10 @@ package build does not include `self-update`, install a current binary from the
 [official Restic releases](https://github.com/restic/restic/releases). Ensure
 `/usr/local/bin/restic` is the version used by both your shell and cron.
 
-The cron daemon must be available
-when `make init` bootstraps a new Restic repository or `make restore-restic`
-completes a restore. Those flows install a ten-minute schedule in
-`/etc/cron.d/hermes` and enable `cron.service` or `crond.service` when
-systemd is managing the host. On a non-systemd host, start the cron daemon
-before running those flows; the installer accepts an already-running `cron`
-or `crond` process. Installing the executable alone is not sufficient.
+When `make init` bootstraps a new Restic repository or `make restore-restic`
+completes a restore, the flow installs a ten-minute schedule in
+`/etc/cron.d/hermes`. It enables `cron.service` or `crond.service` when systemd
+manages the host; otherwise it starts the installed cron daemon directly.
 
 ---
 
