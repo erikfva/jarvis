@@ -8,6 +8,10 @@ CRON_FILE=/etc/cron.d/hermes
 [[ $EUID -eq 0 ]] || { echo "Run backup cron installation as root." >&2; exit 1; }
 make_path=$(command -v make) || { echo "Make is required to schedule backups." >&2; exit 1; }
 
+cron_is_running() {
+    pgrep -x cron >/dev/null 2>&1 || pgrep -x crond >/dev/null 2>&1
+}
+
 cron_tmp=$(mktemp /etc/cron.d/hermes.XXXXXX)
 printf -v project_quoted '%q' "$PROJECT_ROOT"
 printf -v make_quoted '%q' "$make_path"
@@ -30,11 +34,31 @@ if command -v systemctl >/dev/null 2>&1; then
 fi
 
 if [[ $cron_enabled -eq 0 ]]; then
-    if pgrep -x cron >/dev/null 2>&1 || pgrep -x crond >/dev/null 2>&1; then
+    if cron_is_running; then
         echo "Cron entry installed; cron daemon is already running outside systemd."
     else
-        echo "Cron entry installed, but no manageable cron service or running daemon was found." >&2
-        exit 1
+        cron_start_status=0
+        if command -v cron >/dev/null 2>&1; then
+            cron || cron_start_status=$?
+        elif command -v crond >/dev/null 2>&1; then
+            crond || cron_start_status=$?
+        else
+            echo "Cron entry installed, but no cron daemon executable was found." >&2
+            exit 1
+        fi
+
+        for _ in {1..10}; do
+            if cron_is_running; then
+                cron_enabled=1
+                break
+            fi
+            sleep 0.1
+        done
+        if [[ $cron_enabled -eq 0 ]]; then
+            echo "Cron entry installed, but the cron daemon failed to start (exit status $cron_start_status)." >&2
+            exit 1
+        fi
+        echo "Cron entry installed; started the daemon directly because no manageable system service was available."
     fi
 fi
 
