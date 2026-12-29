@@ -25,9 +25,42 @@ jarvis/hermes-docker/
 
 ## Requirements
 
-`make` must be installed. It is not part of the Docker install — add it with
-your package manager (`apt-get install make`, `dnf install make`,
-`brew install make`).
+The deployment requires Docker Engine with the `docker compose` plugin and
+`make`. Install Make with your package manager (`apt-get install make`,
+`dnf install make`, `brew install make`).
+
+Restic-backed remote backups require Restic **0.14.0 or newer** and a cron
+daemon. Repository format v2, used by this setup, cannot be opened by older
+Restic versions. When a Restic credentials file is configured, `make init`
+checks that Restic and cron are installed. If either is missing on Debian or
+Ubuntu, it runs `apt-get update` and installs the missing package(s) (`restic`
+and/or `cron`), using `sudo` when needed. On Fedora or RHEL, install missing
+packages manually with `sudo dnf install restic cronie`. `make init` also
+updates Restic versions older than 0.14.0 to the current official release
+using Restic's `self-update` command. Then verify the Restic version:
+
+```bash
+restic version
+```
+
+If the installed package does not include `self-update`, update to the current
+official binary manually:
+
+```bash
+sudo restic self-update --output /usr/local/bin/restic
+hash -r
+restic version
+```
+
+The official `self-update` command verifies the release signature. If your
+package build does not include `self-update`, install a current binary from the
+[official Restic releases](https://github.com/restic/restic/releases). Ensure
+`/usr/local/bin/restic` is the version used by both your shell and cron.
+
+When `make init` bootstraps a new Restic repository or `make restore-restic`
+completes a restore, the flow installs a ten-minute schedule in
+`/etc/cron.d/hermes`. It enables `cron.service` or `crond.service` when systemd
+manages the host; otherwise it starts the installed cron daemon directly.
 
 ---
 
@@ -89,12 +122,14 @@ data/
 ```
 
 The image runs on s6-overlay. `/etc/cont-init.d/` scripts execute in
-alphabetical order, so the project's hook is numbered to run **first**:
+alphabetical order:
 
 ```
-00-render-config        ← this project: renders config.yaml from the template
-01-hermes-setup         ← official: UID remap, ownership, seeding, migrations
-02-reconcile-profiles   ← official: gateway s6 slots
+00-render-config         ← renders config.yaml from the template
+01-hermes-setup          ← official: UID remap, ownership, seeding, migrations
+016-inject-provider-key  ← writes the configured provider key into data/.env
+017-setup-voice          ← installs/configures voice extras in persistent data
+02-reconcile-profiles    ← official: gateway s6 slots
 ```
 
 `00-render-config` substitutes `@@VARIABLE@@` placeholders with values from the
@@ -134,6 +169,26 @@ the `setup` wizard) is left untouched unless
 `HERMES_INJECT_PROVIDER_KEY_FORCE=1`. Overrides: `HERMES_KEY_SOURCE` (env var
 holding the secret, default `OPENAI_API_KEY`) and `HERMES_PROVIDER_KEY_ENV`
 (name to write, default: `model.key_env` from `config.yaml`).
+
+### Voice support
+
+The image includes `ffmpeg` and `curl`. On first boot, `017-setup-voice`
+installs Hermes' `stt-whisper` and `edge-tts` extras together through Hermes'
+package manager into the mounted `/opt/data` state directory. It checks the
+active managed generation on later boots and reinstalls if that environment
+was removed or is incomplete. The hook also applies these settings to existing
+configs:
+
+```yaml
+stt: {enabled: true, provider: local, local: {model: small}, language: es}
+tts: {provider: edge, edge: {voice: es-BO-MarceloNeural, speed: 1.0}}
+voice: {auto_tts: true, auto_tts_mode: voice_only}
+```
+
+The first local Whisper use downloads the `small` model to Hermes' persistent
+Hugging Face cache. Telegram voice messages are transcribed locally in Spanish;
+with `voice_only`, Hermes sends an audio reply only to incoming voice messages.
+The helper in `data/eju_tools/stt.py` is available for manual audio inspection.
 
 ### Why `base_url` is written literally
 
@@ -314,6 +369,30 @@ state — sessions, memories, skills, configuration — so a plain restore is en
 tar -xzf backups/hermes-data-20261211T120000Z.tar.gz -C ./data
 ```
 
+For encrypted remote backups, install Restic and cron as described in
+[Requirements](#requirements), then create `.env.restic` from
+[`.env.restic.example`](.env.restic.example). Set the S3-compatible repository,
+Restic password, access keys, region, and backend options for your provider.
+Keep the file owned by the user running the scripts and mode `0600`:
+
+```bash
+cp .env.restic.example .env.restic
+sudo chown root:root .env.restic
+sudo chmod 0600 .env.restic
+sudoedit .env.restic
+```
+
+When `.env.restic` is present, `make init` checks the repository. On an empty
+repository it starts Hermes, makes the first encrypted snapshot, and installs
+the ten-minute backup schedule. If Hermes snapshots already exist, it restores
+the latest one. Use `make backup-restic` for a manual snapshot,
+`make restore-restic` to restore the latest snapshot, and `make prune-restic`
+to apply retention. The restore command also installs the cron schedule and
+applies retention after the gateway is healthy. `/root/hermes-backup.env` is
+the default fallback when `.env.restic` is absent; set `RESTIC_ENV_FILE` to use
+another protected config path. Run these `make` commands as the deployment
+user; they use `sudo` for the Restic and cron steps that need root access.
+
 ---
 
 ## Security notes
@@ -360,6 +439,9 @@ make shell         # shell as the hermes user
 make shell-root    # shell as root (debugging)
 make setup         # interactive wizard (stops the gateway first)
 make backup        # snapshot ./data
+make backup-restic # encrypted remote snapshot (requires Restic config)
+make restore-restic # restore the latest encrypted snapshot
+make prune-restic  # apply remote snapshot retention
 make versions      # available release tags
 make update        # pull + rebuild + restart
 make render        # re-render config.yaml (keeps a backup)
