@@ -41,4 +41,39 @@ command -v cron >/dev/null 2>&1 || command -v crond >/dev/null 2>&1 || {
     exit 1
 }
 
-echo "==> Restic and cron are installed."
+restic_version=$(restic version | awk 'NR == 1 { print $2 }')
+if [[ $restic_version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+    restic_major=${BASH_REMATCH[1]}
+    restic_minor=${BASH_REMATCH[2]}
+else
+    echo "Could not determine the installed Restic version: $restic_version" >&2
+    exit 1
+fi
+
+if (( restic_major == 0 && restic_minor < 14 )); then
+    echo "==> Restic $restic_version is too old; updating to the current official release."
+    if [[ $EUID -eq 0 ]]; then
+        restic self-update --output /usr/local/bin/restic
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo restic self-update --output /usr/local/bin/restic
+    else
+        echo "Restic $restic_version is too old; rerun make init as root or update Restic manually." >&2
+        exit 1
+    fi
+
+    updated_version=$(/usr/local/bin/restic version | awk 'NR == 1 { print $2 }')
+    if [[ $updated_version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+        updated_major=${BASH_REMATCH[1]}
+        updated_minor=${BASH_REMATCH[2]}
+    else
+        echo "Could not determine the updated Restic version: $updated_version" >&2
+        exit 1
+    fi
+    if (( updated_major == 0 && updated_minor < 14 )); then
+        echo "Restic update produced version $updated_version; version 0.14.0 or newer is required." >&2
+        exit 1
+    fi
+    restic_version=$updated_version
+fi
+
+echo "==> Restic $restic_version and cron are installed."

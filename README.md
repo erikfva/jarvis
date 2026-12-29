@@ -35,15 +35,16 @@ Restic versions. When a Restic credentials file is configured, `make init`
 checks that Restic and cron are installed. If either is missing on Debian or
 Ubuntu, it runs `apt-get update` and installs the missing package(s) (`restic`
 and/or `cron`), using `sudo` when needed. On Fedora or RHEL, install missing
-packages manually with `sudo dnf install restic cronie`. Then verify the
-Restic version:
+packages manually with `sudo dnf install restic cronie`. `make init` also
+updates Restic versions older than 0.14.0 to the current official release
+using Restic's `self-update` command. Then verify the Restic version:
 
 ```bash
 restic version
 ```
 
-If that reports a version older than 0.14.0, update to the current official
-binary with:
+If the installed package does not include `self-update`, update to the current
+official binary manually:
 
 ```bash
 sudo restic self-update --output /usr/local/bin/restic
