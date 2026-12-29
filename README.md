@@ -122,12 +122,14 @@ data/
 ```
 
 The image runs on s6-overlay. `/etc/cont-init.d/` scripts execute in
-alphabetical order, so the project's hook is numbered to run **first**:
+alphabetical order:
 
 ```
-00-render-config        ← this project: renders config.yaml from the template
-01-hermes-setup         ← official: UID remap, ownership, seeding, migrations
-02-reconcile-profiles   ← official: gateway s6 slots
+00-render-config         ← renders config.yaml from the template
+01-hermes-setup          ← official: UID remap, ownership, seeding, migrations
+016-inject-provider-key  ← writes the configured provider key into data/.env
+017-setup-voice          ← installs/configures voice extras in persistent data
+02-reconcile-profiles    ← official: gateway s6 slots
 ```
 
 `00-render-config` substitutes `@@VARIABLE@@` placeholders with values from the
@@ -167,6 +169,26 @@ the `setup` wizard) is left untouched unless
 `HERMES_INJECT_PROVIDER_KEY_FORCE=1`. Overrides: `HERMES_KEY_SOURCE` (env var
 holding the secret, default `OPENAI_API_KEY`) and `HERMES_PROVIDER_KEY_ENV`
 (name to write, default: `model.key_env` from `config.yaml`).
+
+### Voice support
+
+The image includes `ffmpeg` and `curl`. On first boot, `017-setup-voice`
+installs Hermes' `stt-whisper` and `edge-tts` extras together through Hermes'
+package manager into the mounted `/opt/data` state directory. It checks the
+active managed generation on later boots and reinstalls if that environment
+was removed or is incomplete. The hook also applies these settings to existing
+configs:
+
+```yaml
+stt: {enabled: true, provider: local, local: {model: small}, language: es}
+tts: {provider: edge, edge: {voice: es-BO-MarceloNeural, speed: 1.0}}
+voice: {auto_tts: true, auto_tts_mode: voice_only}
+```
+
+The first local Whisper use downloads the `small` model to Hermes' persistent
+Hugging Face cache. Telegram voice messages are transcribed locally in Spanish;
+with `voice_only`, Hermes sends an audio reply only to incoming voice messages.
+The helper in `data/eju_tools/stt.py` is available for manual audio inspection.
 
 ### Why `base_url` is written literally
 

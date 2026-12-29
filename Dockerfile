@@ -39,6 +39,13 @@ LABEL org.opencontainers.image.title="hermes-agent-deploy" \
 #   (USER root is already the image default for the build stage.)
 # -----------------------------------------------------------------------------
 
+# Audio support needs FFmpeg for Telegram audio conversion. Hermes' Python
+# extras are installed at boot into /opt/data because Compose mounts that
+# persistent directory over the image's /opt/data.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ffmpeg curl \
+ && rm -rf /var/lib/apt/lists/*
+
 # Config template read by the boot hook. Kept outside /opt/hermes, which is
 # root-owned and read-only to the runtime user.
 COPY config/config.yaml.template /opt/hermes-templates/config.yaml.template
@@ -56,6 +63,11 @@ COPY scripts/00-render-config /etc/cont-init.d/00-render-config
 # OPENAI_API_KEY.
 COPY scripts/016-inject-provider-key /etc/cont-init.d/016-inject-provider-key
 
+# Install and configure Hermes' voice extras after /opt/data is mounted and
+# official setup has prepared it, before the gateway starts.
+COPY scripts/017-setup-voice /etc/cont-init.d/017-setup-voice
+
 RUN chmod 0755 /etc/cont-init.d/00-render-config \
  && chmod 0755 /etc/cont-init.d/016-inject-provider-key \
+ && chmod 0755 /etc/cont-init.d/017-setup-voice \
  && chmod 0644 /opt/hermes-templates/config.yaml.template

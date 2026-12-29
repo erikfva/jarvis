@@ -32,6 +32,26 @@ model:
   key_env: OPENAI_API_KEY
   context_length: @@HERMES_MODEL_CONTEXT_LENGTH@@
 
+# --- Voice (local Whisper STT + Edge TTS) -----------------------------------
+# The 017-setup-voice boot hook installs both managed extras together and
+# applies these settings to existing configs too.
+stt:
+  enabled: true
+  provider: local
+  local:
+    model: small
+  language: es
+
+tts:
+  provider: edge
+  edge:
+    voice: es-BO-MarceloNeural
+    speed: 1.0
+
+voice:
+  auto_tts: true
+  auto_tts_mode: voice_only
+
 # --- Webapp (browser UI) -----------------------------------------------------
 # host MUST stay 0.0.0.0 inside a container: with 127.0.0.1 the published port
 # cannot reach it. A non-loopback host requires an auth provider, so
