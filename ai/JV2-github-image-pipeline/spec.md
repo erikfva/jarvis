@@ -39,10 +39,10 @@ delivery.
 Pull request
   -> GitHub Actions builds linux/amd64 without registry push
 
-Trusted default-branch push or versioned release tag
+Trusted default-branch push
   -> GitHub Actions builds linux/amd64 + linux/arm64
-  -> GHCR publishes traceable image tags and OCI metadata
-  -> operator pulls a selected version or immutable digest on the VPS
+  -> GHCR publishes the mutable latest tag and OCI metadata
+  -> workflow deletes superseded tagged package versions
 ```
 
 | Decision | Choice |
@@ -52,8 +52,8 @@ Trusted default-branch push or versioned release tag
 | Pull request | Build only; no image publication or registry write permission |
 | Published platforms | `linux/amd64` and `linux/arm64` in one manifest build |
 | Authentication | Repository-scoped `GITHUB_TOKEN`; no personal access token |
-| Upstream Hermes release | `HERMES_VERSION` build argument, separate from wrapper release tags |
-| Production deployment | Pull an immutable version tag or image digest; no automatic rollout |
+| Upstream Hermes release | `HERMES_VERSION` build argument, separate from the wrapper image tag |
+| Production deployment | Pull the single retained `latest` tag; no automatic rollout |
 
 ### 3.1 Image identity and tags
 
@@ -61,21 +61,19 @@ The published image name is `ghcr.io/<owner>/<repository>`, normalized to the
 lowercase form required by GHCR. It is the wrapper image built from this
 repository, not the upstream `nousresearch/hermes-agent` image.
 
-Use these tags:
+Use this tag:
 
 | Event | Tags |
 |---|---|
-| Default-branch push | `latest` and `sha-<short-commit>` |
-| Versioned Git release tag `vX.Y.Z` | `vX.Y.Z` and `sha-<short-commit>` |
+| Default-branch push | `latest` |
 | Pull request | No pushed tag or manifest |
 
-Release tags are immutable in the release process. Before publishing a
-versioned release, the workflow must verify that the tag is unused; if it
-already exists, fail without changing it. The short-SHA tag is a traceability
-alias; the published digest is the immutable image identity operators can
-record for recovery.
+After each trusted publication, the workflow removes all superseded tagged
+versions from GHCR. It keeps the package version carrying `latest` and leaves
+untagged manifests alone because a multi-platform index may reference them.
+This deliberately does not preserve per-commit or versioned rollback tags.
 
-The wrapper release tag and upstream Hermes version are different values. The
+The wrapper image tag and upstream Hermes version are different values. The
 workflow must pass `HERMES_VERSION` as the Docker build argument for
 `FROM nousresearch/hermes-agent:${HERMES_VERSION}`. Configure it through a
 GitHub repository variable or a documented workflow default matching the
@@ -83,22 +81,17 @@ supported pinned release. Never read the developer's ignored `.env` in CI.
 Record the upstream value as an OCI label or release metadata so a published
 wrapper image can be reproduced from its source commit and base version.
 
-The deployment image reference must keep those values separate. Introduce or
-document a wrapper tag setting such as `HERMES_IMAGE_TAG`; do not pass a
-wrapper release tag as the Dockerfile's `HERMES_VERSION` build argument. The
-Compose and standalone deployment instructions must be able to select
-`ghcr.io/<owner>/<repository>:vX.Y.Z` or a digest while retaining the correct
-upstream base version for local rebuilds.
+The deployment image reference must keep those values separate. The Compose
+and standalone deployment instructions use
+`ghcr.io/<owner>/<repository>:latest`; local rebuilds still use the configured
+upstream `HERMES_VERSION`.
 
-The existing `make push` command currently publishes `:$(HERMES_VERSION)` and
-`:latest`. It must not silently overwrite a CI release tag or publish a
-different image under a tag with a different meaning. Update its tag handling
-to share the documented wrapper tag setting, or clearly scope manual pushes to
-a separate image reference.
+The existing `make push` command remains available for manual publication to a
+separate image reference and explicit manual tag.
 
-The default-branch image tag may move as commits land. Production recovery
-instructions must use a versioned tag or digest, not `latest` or a moving
-branch tag.
+The `latest` tag moves as commits land. The workflow reports its digest for
+traceability, but old tagged versions are deleted, so previous releases are
+not guaranteed to remain pullable for rollback.
 
 ### 3.2 Workflow triggers
 
@@ -108,8 +101,8 @@ workflow definition. It builds at least `linux/amd64`, does not log in to
 GHCR, and does not push an image.
 
 The publishing workflow runs on pushes to the repository's default branch and
-on versioned release tags. Fork pull requests and other untrusted events must
-never receive package-write permissions or publish an image. Workflow
+can be manually dispatched only for that branch. Fork pull requests and other
+untrusted events must never receive package-write permissions or publish an image. Workflow
 permissions are scoped to the job that needs them: `contents: read` for the
 build and `packages: write` only for trusted publishing.
 
@@ -156,13 +149,14 @@ The publishing workflow must:
    trusted event metadata.
 3. Build the Dockerfile with `HERMES_VERSION` and the target platforms
    `linux/amd64,linux/arm64` in a single Buildx invocation.
-4. Push only the tags permitted for that event: `latest` and a short SHA for
-   the default branch, or the version and short SHA for a release tag.
+4. Push only the `latest` tag.
 5. Add OCI source, revision, and version labels. Include the upstream
    `HERMES_VERSION` in metadata or a dedicated label.
 6. Use GitHub Actions Buildx cache to reduce repeat builds without caching
    runtime state or secrets.
-7. Report the resulting image tags and digest in the workflow summary without
+7. Delete superseded tagged package versions, retain `latest`, and leave
+   untagged platform manifests in place.
+8. Report the retained image tag and digest in the workflow summary without
    printing credentials.
 
 Pin third-party GitHub Actions to reviewed immutable commit SHAs. Do not use a
@@ -192,30 +186,28 @@ deployment concern.
 
 ### Release and VPS pull
 
-1. Confirm the wrapper release tag and configured upstream `HERMES_VERSION`.
-2. Push a versioned Git tag in the documented release format.
-3. Confirm the workflow publishes the version tag and short-SHA tag for both
-   supported architectures and reports the image digest.
-4. On the VPS, authenticate to GHCR if the package is private, then pull the
-   selected version or digest.
-5. Record the wrapper source commit, wrapper image tag/digest, and upstream
-   `HERMES_VERSION` in the deployment/recovery notes.
+1. Confirm the configured upstream `HERMES_VERSION`.
+2. Push the trusted commit to the default branch.
+3. Confirm the workflow publishes `latest` for both supported architectures,
+   prunes older tagged versions, and reports the image digest.
+4. On the VPS, authenticate to GHCR if the package is private, then pull
+   `latest`.
+5. Record the wrapper source commit, current digest, and upstream
+   `HERMES_VERSION` in the deployment notes.
 
 ### Default-branch build
 
-Each trusted default-branch push publishes `latest` and a short-SHA tag. Use
-`latest` for convenient development pulls only. Do not use it as the recorded
-production recovery image because it changes on subsequent pushes.
+Each trusted default-branch push publishes `latest` only. The previous tagged
+image is removed after publication. Pull-request builds do not publish.
 
 ## 7. Acceptance criteria
 
 - [ ] Changes to the Docker build inputs trigger a pull request build.
 - [ ] Pull request builds validate `linux/amd64`, pass `HERMES_VERSION`, do
   not push, and do not receive package-write permission.
-- [ ] Default-branch pushes publish `latest` and `sha-<short-commit>` to GHCR.
-- [ ] Versioned release tags publish an immutable version tag and
-  `sha-<short-commit>` to GHCR; the workflow fails before pushing if the
-  release tag already exists.
+- [ ] Default-branch pushes publish only `latest` to GHCR.
+- [ ] After publishing, superseded tagged package versions are deleted while
+  `latest` and untagged platform manifests remain.
 - [ ] Published images support `linux/amd64` and `linux/arm64` through one
   multi-platform manifest.
 - [ ] The GHCR package path is derived from the GitHub repository and is
@@ -228,15 +220,15 @@ production recovery image because it changes on subsequent pushes.
   present in the image, workflow artifacts, or build cache.
 - [ ] OCI metadata identifies source, commit revision, wrapper image version,
   and upstream `HERMES_VERSION`.
-- [ ] The workflow summary reports tags and digest, and an operator can pull
-  the image by immutable version tag or digest.
+- [ ] The workflow summary reports the `latest` tag and digest, and an
+  operator can pull the image by `latest`.
 - [ ] Repository documentation explains package visibility, pull
   authentication, image tags, and VPS usage.
 - [ ] Compose and standalone deployment instructions can select a published
   wrapper tag or digest independently of the upstream `HERMES_VERSION` build
   argument.
-- [ ] `make push` cannot silently overwrite a CI-managed release tag with a
-  different semantic meaning.
+- [ ] `make push` remains scoped to a separate image reference and explicit
+  manual tag.
 - [ ] Existing local build and manual publishing commands continue to work.
 - [ ] A clean VPS can run the published wrapper image with its persistent
   `/opt/data` mount and without Docker Compose.
@@ -246,8 +238,8 @@ production recovery image because it changes on subsequent pushes.
 | Risk | Mitigation |
 |---|---|
 | Pull request code receives registry credentials | Keep PR jobs read-only and never log in to GHCR on pull request events |
-| A mutable tag points at an unexpected build | Use a release tag or recorded image digest for production and recovery |
-| Wrapper tag is confused with upstream Hermes version | Keep wrapper release tag separate; pass and record `HERMES_VERSION` independently |
+| A mutable tag points at an unexpected build | Record the current digest and commit; old tagged versions are intentionally pruned |
+| Wrapper tag is confused with upstream Hermes version | Keep `latest` separate from upstream `HERMES_VERSION` and record both |
 | Multi-platform build publishes only one architecture | Build both platforms in one Buildx invocation and inspect the published manifest |
 | GHCR package is private and VPS cannot pull it | Document package visibility and provision pull-only VPS authentication out of band |
 | Build cache accidentally retains state or secrets | Exclude runtime paths from context and use no secret-bearing build arguments |
