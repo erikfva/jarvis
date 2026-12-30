@@ -14,7 +14,6 @@ dist/
 # Local tooling & VCS noise
 .git/
 .gitignore
-.github/
 *.tar
 *.tar.gz
 *.tgz

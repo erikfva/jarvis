@@ -277,22 +277,80 @@ make up
 
 ### Option B — push a multi-arch image to a registry
 
-Build once on your machine, pull everywhere; works for amd64 and arm64.
+GitHub Actions is the supported path for publishing the wrapper to GHCR.
+Pull-request builds validate `linux/amd64` without registry login or publication.
+Trusted pushes to `main` publish `latest` and `sha-<12-character commit>`; a
+Git tag matching `vX.Y.Z` publishes that version plus the short-SHA alias.
+Both publication paths publish a single manifest for `linux/amd64` and
+`linux/arm64`.
+
+Configure the upstream base through the GitHub repository variable
+`HERMES_VERSION` (default: `v1.0.2`). This value is separate from wrapper
+release tags. The workflows add source, commit revision, wrapper version, and
+upstream base metadata to the image.
+
+The package is derived as `ghcr.io/<owner>/<repository>` in lowercase. GHCR
+package visibility must be set intentionally in the package settings; this
+project assumes private-package operation unless the maintainer publishes it
+as public. For a private GHCR package, authenticate the VPS separately:
+
+```bash
+echo "$GHCR_TOKEN" | docker login ghcr.io -u <github-user> --password-stdin
+docker pull ghcr.io/<owner>/<repository>:vX.Y.Z
+```
+
+Do not put the registry token in `.env`, the project image, or repository
+secrets used by pull requests. Package visibility and pull credentials are
+operator deployment concerns. Never use `latest` as the recovery reference.
+
+Manual publishing remains available, but it is explicitly separate from
+CI-managed release tags:
 
 ```bash
 # .env
 REGISTRY_NAMESPACE=youruser        # Docker Hub
 # REGISTRY=ghcr.io/youruser        # or GHCR
+HERMES_IMAGE_TAG=manual-v1.0.2
 
 docker login
-make push                          # linux/amd64,linux/arm64 → :v1.0.2 and :latest
+make push                          # linux/amd64,linux/arm64 → manual-v1.0.2
 ```
 
-Then on the VPS, set `HERMES_IMAGE=youruser/hermes-agent` in `.env` and:
+`make push` refuses tags matching `vX.Y.Z`, so it cannot overwrite a
+GitHub Actions release tag.
+
+To pull a published wrapper by tag on the VPS, set:
 
 ```bash
-docker compose pull && docker compose up -d
+HERMES_IMAGE=ghcr.io/yourname/jarvis
+HERMES_IMAGE_TAG=v1.0.2
+HERMES_IMAGE_REF=
 ```
+
+Then run `docker compose pull && docker compose up -d`. For an immutable
+digest, record the digest reported by the workflow and set:
+
+```bash
+HERMES_IMAGE_REF=ghcr.io/yourname/jarvis@sha256:<digest>
+```
+
+The upstream `HERMES_VERSION` remains independent of all wrapper tag settings
+and is used only for rebuilding the wrapper locally.
+
+Standalone Docker deployment does not require Compose:
+
+```bash
+docker run -d --name hermes \
+  --restart unless-stopped \
+  --env-file .env \
+  -p 127.0.0.1:8642:8642 \
+  -p 127.0.0.1:9120:9120 \
+  -v /opt/data:/opt/data \
+  ghcr.io/yourname/jarvis:v1.0.2
+```
+
+After pulling, record the wrapper source commit, wrapper tag or digest, and
+upstream `HERMES_VERSION` together for recovery.
 
 ### Option C — `docker save` / `docker load` with scp (no registry)
 

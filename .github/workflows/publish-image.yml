@@ -1,0 +1,136 @@
+name: Publish wrapper image
+
+on:
+  push:
+    branches:
+      - "main"
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-wrapper-image
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      HERMES_VERSION: ${{ vars.HERMES_VERSION || 'v1.0.2' }}
+    steps:
+      - name: Check out trusted commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Derive image and tags
+        id: image
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          package="${REPOSITORY,,}"
+          short_sha="${SHA:0:12}"
+          echo "name=ghcr.io/${package}" >> "$GITHUB_OUTPUT"
+          echo "sha=sha-${short_sha}" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Invalid version tag: $REF_NAME" >&2
+              exit 1
+            fi
+            echo "release=$REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "wrapper_version=$REF_NAME" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=" >> "$GITHUB_OUTPUT"
+            echo "wrapper_version=sha-${short_sha}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@68827325e0b33c7199eb31dd4e31fbe9023e06e3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4aa2c0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0b
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Reject existing release tag
+        if: steps.image.outputs.release != ''
+        env:
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
+          RELEASE_TAG: ${{ steps.image.outputs.release }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="${IMAGE_NAME}:${RELEASE_TAG}"
+          if output="$(docker manifest inspect "$image" 2>&1)"; then
+            echo "Refusing to overwrite existing immutable tag ${RELEASE_TAG}" >&2
+            exit 1
+          elif grep -Eqi 'manifest unknown|no such manifest' <<< "$output"; then
+            echo "Confirmed ${image} does not exist; release may proceed."
+          else
+            echo "Unable to verify whether immutable tag ${RELEASE_TAG} exists:" >&2
+            printf '%s\n' "$output" >&2
+            exit 1
+          fi
+
+      - name: Build and publish multi-platform image
+        id: publish
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.image.outputs.name }}:${{ steps.image.outputs.sha }}
+            ${{ github.ref_type == 'tag' && format('{0}:{1}', steps.image.outputs.name, steps.image.outputs.release) || format('{0}:latest', steps.image.outputs.name) }}
+          build-args: |
+            HERMES_VERSION=${{ env.HERMES_VERSION }}
+            OCI_SOURCE=${{ github.server_url }}/${{ github.repository }}
+            OCI_REVISION=${{ github.sha }}
+            OCI_VERSION=${{ steps.image.outputs.wrapper_version }}
+            OCI_UPSTREAM_VERSION=${{ env.HERMES_VERSION }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.image.outputs.wrapper_version }}
+            org.opencontainers.image.base.name=docker.io/nousresearch/hermes-agent:${{ env.HERMES_VERSION }}
+            org.opencontainers.image.base.version=${{ env.HERMES_VERSION }}
+            org.hermes-agent.upstream-version=${{ env.HERMES_VERSION }}
+          cache-from: type=gha,scope=wrapper-image
+          cache-to: type=gha,mode=max,scope=wrapper-image
+
+      - name: Report published image
+        env:
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
+          SHORT_SHA_TAG: ${{ steps.image.outputs.sha }}
+          RELEASE_TAG: ${{ steps.image.outputs.release }}
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "## Published wrapper image"
+            echo ""
+            echo "- Image: \`${IMAGE_NAME}\`"
+            echo "- Short-SHA tag: \`${SHORT_SHA_TAG}\`"
+            if [[ -n "$RELEASE_TAG" ]]; then
+              echo "- Release tag: \`${RELEASE_TAG}\`"
+            else
+              echo "- Default-branch tag: \`latest\`"
+            fi
+            echo "- Digest: \`${DIGEST}\`"
+            echo "- Upstream Hermes: \`${HERMES_VERSION}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
