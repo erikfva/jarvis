@@ -39,14 +39,13 @@ stt:
   enabled: true
   provider: local
   local:
-    model: small
+    model: base
   language: es
 
 tts:
   provider: edge
   edge:
     voice: es-BO-MarceloNeural
-    speed: 1.0
 
 voice:
   auto_tts: true

@@ -59,11 +59,12 @@ fi
 # as well as freshly rendered ones. Run through Hermes as the service account.
 run_hermes config set stt.enabled true
 run_hermes config set stt.provider local
-run_hermes config set stt.local.model small
+run_hermes config set stt.local.model base
 run_hermes config set stt.language es
 run_hermes config set tts.provider edge
 run_hermes config set tts.edge.voice es-BO-MarceloNeural
-run_hermes config set tts.edge.speed 1.0
+run_hermes config unset tts.edge.speed || true
+run_hermes config unset tts.speed || true
 run_hermes config set voice.auto_tts true
 run_hermes config set voice.auto_tts_mode voice_only
 
