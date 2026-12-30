@@ -294,32 +294,33 @@ make up
 
 GitHub Actions is the supported path for publishing the wrapper to GHCR.
 Pull-request builds validate `linux/amd64` without registry login or publication.
-Trusted pushes to `main` publish `latest` and `sha-<12-character commit>`; a
-Git tag matching `vX.Y.Z` publishes that version plus the short-SHA alias.
-Both publication paths publish a single manifest for `linux/amd64` and
-`linux/arm64`.
+Each trusted push to `main` publishes one multi-platform image under the
+mutable `latest` tag for `linux/amd64` and `linux/arm64`. The workflow removes
+superseded tagged package versions after publishing. It leaves untagged
+platform manifests alone because the retained multi-platform `latest` image
+may reference them. Pull-request builds never publish.
 
 Configure the upstream base through the GitHub repository variable
-`HERMES_VERSION` (default: `v1.0.2`). This value is separate from wrapper
-release tags. The workflows add source, commit revision, wrapper version, and
-upstream base metadata to the image.
+`HERMES_VERSION` (default: `v1.0.2`). The workflow adds source, commit
+revision, and upstream base metadata to the image. It publishes no per-commit
+or release tags; `latest` moves with each trusted push to `main`.
 
-The package is derived as `ghcr.io/<owner>/<repository>` in lowercase. GHCR
-package visibility must be set intentionally in the package settings; this
-project assumes private-package operation unless the maintainer publishes it
-as public. For a private GHCR package, authenticate the VPS separately:
+The package is derived as `ghcr.io/<owner>/<repository>` in lowercase. The
+current package is public, so Docker can pull it without a registry login. If
+visibility changes to private, authenticate the VPS separately:
 
 ```bash
 echo "$GHCR_TOKEN" | docker login ghcr.io -u <github-user> --password-stdin
-docker pull ghcr.io/<owner>/<repository>:vX.Y.Z
+docker pull ghcr.io/<owner>/<repository>:latest
 ```
 
 Do not put the registry token in `.env`, the project image, or repository
 secrets used by pull requests. Package visibility and pull credentials are
-operator deployment concerns. Never use `latest` as the recovery reference.
+operator deployment concerns. The workflow summary records the current image
+digest, but old tagged versions are removed after publication, so `latest` is
+the only retained pull tag.
 
-Manual publishing remains available, but it is explicitly separate from
-CI-managed release tags:
+Manual publishing remains available under a separate image reference and tag:
 
 ```bash
 # .env
@@ -331,28 +332,24 @@ docker login
 make push                          # linux/amd64,linux/arm64 → manual-v1.0.2
 ```
 
-`make push` refuses tags matching `vX.Y.Z`, so it cannot overwrite a
-GitHub Actions release tag.
+`make push` refuses tags matching `vX.Y.Z`; use an explicit manual tag for
+manual publication.
 
 To pull a published wrapper by tag on the VPS, set:
 
 ```bash
-HERMES_IMAGE=ghcr.io/yourname/jarvis
-HERMES_IMAGE_TAG=v1.0.2
-HERMES_IMAGE_REF=
+HERMES_IMAGE_REF=ghcr.io/erikfva/jarvis:latest
 ```
 
 Then run `make up`; it pulls the selected image reference and skips the local
 build. Plain `make init` uses Compose and the local image; `make init prod`
 uses this reference directly for first start and existing-snapshot restore.
-For an immutable digest, record the digest reported by the workflow and set:
+The workflow summary reports a digest for the current publication. Since old
+tagged versions are pruned, that digest is useful for identifying the current
+image, but does not guarantee that older images remain pullable for rollback.
 
-```bash
-HERMES_IMAGE_REF=ghcr.io/yourname/jarvis@sha256:<digest>
-```
-
-For standalone prod mode, set `HERMES_IMAGE_REF` to the desired GHCR tag or
-digest and run `make init prod`. The image must be accessible to Docker (log in
+For standalone prod mode, set `HERMES_IMAGE_REF` to the GHCR `latest` tag and
+run `make init prod`. The image must be accessible to Docker (log in
 to GHCR first if the package is private).
 
 The upstream `HERMES_VERSION` remains independent of all wrapper tag settings

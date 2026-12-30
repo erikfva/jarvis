@@ -4,8 +4,7 @@ on:
   push:
     branches:
       - "main"
-    tags:
-      - "v[0-9]*.[0-9]*.[0-9]*"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -18,6 +17,7 @@ jobs:
   publish:
     name: Build and publish
     runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
     permissions:
       contents: read
       packages: write
@@ -27,12 +27,10 @@ jobs:
       - name: Check out trusted commit
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
-      - name: Derive image and tags
+      - name: Derive image metadata
         id: image
         shell: bash
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
           REPOSITORY: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
@@ -40,18 +38,7 @@ jobs:
           package="${REPOSITORY,,}"
           short_sha="${SHA:0:12}"
           echo "name=ghcr.io/${package}" >> "$GITHUB_OUTPUT"
-          echo "sha=sha-${short_sha}" >> "$GITHUB_OUTPUT"
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "Invalid version tag: $REF_NAME" >&2
-              exit 1
-            fi
-            echo "release=$REF_NAME" >> "$GITHUB_OUTPUT"
-            echo "wrapper_version=$REF_NAME" >> "$GITHUB_OUTPUT"
-          else
-            echo "release=" >> "$GITHUB_OUTPUT"
-            echo "wrapper_version=sha-${short_sha}" >> "$GITHUB_OUTPUT"
-          fi
+          echo "wrapper_version=sha-${short_sha}" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@68827325e0b33c7199eb31dd4e31fbe9023e06e3
@@ -66,26 +53,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Reject existing release tag
-        if: steps.image.outputs.release != ''
-        env:
-          IMAGE_NAME: ${{ steps.image.outputs.name }}
-          RELEASE_TAG: ${{ steps.image.outputs.release }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          image="${IMAGE_NAME}:${RELEASE_TAG}"
-          if output="$(docker manifest inspect "$image" 2>&1)"; then
-            echo "Refusing to overwrite existing immutable tag ${RELEASE_TAG}" >&2
-            exit 1
-          elif grep -Eqi 'manifest unknown|no such manifest' <<< "$output"; then
-            echo "Confirmed ${image} does not exist; release may proceed."
-          else
-            echo "Unable to verify whether immutable tag ${RELEASE_TAG} exists:" >&2
-            printf '%s\n' "$output" >&2
-            exit 1
-          fi
-
       - name: Build and publish multi-platform image
         id: publish
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83
@@ -93,9 +60,7 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: |
-            ${{ steps.image.outputs.name }}:${{ steps.image.outputs.sha }}
-            ${{ github.ref_type == 'tag' && format('{0}:{1}', steps.image.outputs.name, steps.image.outputs.release) || format('{0}:latest', steps.image.outputs.name) }}
+          tags: ${{ steps.image.outputs.name }}:latest
           build-args: |
             HERMES_VERSION=${{ env.HERMES_VERSION }}
             OCI_SOURCE=${{ github.server_url }}/${{ github.repository }}
@@ -112,11 +77,59 @@ jobs:
           cache-from: type=gha,scope=wrapper-image
           cache-to: type=gha,mode=max,scope=wrapper-image
 
+      - name: Remove superseded tagged images
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          PACKAGE_NAME: ${{ github.event.repository.name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          package_name="${PACKAGE_NAME,,}"
+          page=1
+          delete_ids=()
+          while :; do
+            response="$(curl --fail --silent --show-error \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/users/${OWNER}/packages/container/${package_name}/versions?per_page=100&page=${page}")"
+            count="$(jq 'length' <<<"$response")"
+            while IFS= read -r version; do
+              version_id="$(jq -r '.id' <<<"$version")"
+              tags="$(jq -c '.metadata.container.tags // []' <<<"$version")"
+              if jq -e 'index("latest") != null' >/dev/null <<<"$tags"; then
+                continue
+              fi
+              if [[ "$(jq 'length' <<<"$tags")" -eq 0 ]]; then
+                # Multi-platform image manifests can be untagged while still
+                # being referenced by the retained latest manifest. Leave them
+                # alone; deleting them could break linux/amd64 or linux/arm64.
+                continue
+              fi
+              delete_ids+=("$version_id")
+            done < <(jq -c '.[]' <<<"$response")
+            if [[ "$count" -lt 100 ]]; then
+              break
+            fi
+            page=$((page + 1))
+          done
+          deleted=0
+          for version_id in "${delete_ids[@]}"; do
+            echo "Deleting superseded GHCR version ${version_id}."
+            curl --fail --silent --show-error --output /dev/null \
+              -X DELETE \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/users/${OWNER}/packages/container/${package_name}/versions/${version_id}"
+            deleted=$((deleted + 1))
+          done
+          echo "Removed ${deleted} superseded tagged image version(s); retained latest and untagged platform manifests."
+
       - name: Report published image
         env:
           IMAGE_NAME: ${{ steps.image.outputs.name }}
-          SHORT_SHA_TAG: ${{ steps.image.outputs.sha }}
-          RELEASE_TAG: ${{ steps.image.outputs.release }}
           DIGEST: ${{ steps.publish.outputs.digest }}
         shell: bash
         run: |
@@ -125,12 +138,7 @@ jobs:
             echo "## Published wrapper image"
             echo ""
             echo "- Image: \`${IMAGE_NAME}\`"
-            echo "- Short-SHA tag: \`${SHORT_SHA_TAG}\`"
-            if [[ -n "$RELEASE_TAG" ]]; then
-              echo "- Release tag: \`${RELEASE_TAG}\`"
-            else
-              echo "- Default-branch tag: \`latest\`"
-            fi
+            echo "- Tag: \`latest\`"
             echo "- Digest: \`${DIGEST}\`"
             echo "- Upstream Hermes: \`${HERMES_VERSION}\`"
           } >> "$GITHUB_STEP_SUMMARY"
