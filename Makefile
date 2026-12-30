@@ -26,9 +26,9 @@ SHELL := /bin/bash
 export
 
 # `make init prod` and `make init MODE=prod` select the standalone Docker
-# runtime. Persist the selected mode in .env so Restic cron jobs use it too.
+# runtime. A plain `make init` always selects Compose and its local build.
 HERMES_RUNTIME ?= compose
-INIT_MODE ?= $(if $(MODE),$(MODE),$(HERMES_RUNTIME))
+INIT_MODE ?= $(if $(MODE),$(MODE),compose)
 ifneq ($(filter prod,$(MAKECMDGOALS)),)
 INIT_MODE := prod
 endif

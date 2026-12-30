@@ -343,9 +343,9 @@ HERMES_IMAGE_REF=
 ```
 
 Then run `make up`; it pulls the selected image reference and skips the local
-build. If Restic is configured, `make init` also uses this reference for both
-the first start and an existing-snapshot restore. For an immutable digest,
-record the digest reported by the workflow and set:
+build. Plain `make init` uses Compose and the local image; `make init prod`
+uses this reference directly for first start and existing-snapshot restore.
+For an immutable digest, record the digest reported by the workflow and set:
 
 ```bash
 HERMES_IMAGE_REF=ghcr.io/yourname/jarvis@sha256:<digest>

@@ -62,13 +62,13 @@ if [[ $repository_exists -eq 1 ]]; then
         repository_exists=0
     else
         echo "Found $snapshot_count Hermes snapshot(s); restoring the latest snapshot."
-        "$make_path" -C "$PROJECT_ROOT" restore-restic
+        "$make_path" -C "$PROJECT_ROOT" restore-restic HERMES_IMAGE_REF=
         exit 0
     fi
 fi
 
 echo "No prior Hermes repository data exists; starting a new Hermes instance."
-"$make_path" -C "$PROJECT_ROOT" up
+"$make_path" -C "$PROJECT_ROOT" up HERMES_IMAGE_REF=
 
 ready=0
 for _ in $(seq 1 60); do
