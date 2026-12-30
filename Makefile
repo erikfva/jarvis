@@ -25,6 +25,22 @@ SHELL := /bin/bash
 -include .env
 export
 
+# `make init prod` and `make init MODE=prod` select the standalone Docker
+# runtime. Persist the selected mode in .env so Restic cron jobs use it too.
+HERMES_RUNTIME ?= compose
+INIT_MODE ?= $(if $(MODE),$(MODE),$(HERMES_RUNTIME))
+ifneq ($(filter prod,$(MAKECMDGOALS)),)
+INIT_MODE := prod
+endif
+ifneq ($(filter compose,$(MAKECMDGOALS)),)
+INIT_MODE := compose
+endif
+ifneq ($(filter-out prod compose,$(INIT_MODE)),)
+$(error INIT_MODE must be either 'compose' or 'prod')
+endif
+HERMES_RUNTIME := $(INIT_MODE)
+export HERMES_RUNTIME
+
 COMPOSE ?= docker compose
 PROJECT_NAME ?= $(COMPOSE_PROJECT_NAME)
 
@@ -48,7 +64,7 @@ BACKUP_DIR ?= ./backups
 DATE := $(shell date -u +%Y%m%dT%H%M%SZ)
 
 # ----------------------------------------------------------------------------
-.PHONY: help init build buildx up down restart logs ps shell setup versions \
+.PHONY: help init prod compose build buildx up down restart logs ps shell setup versions \
         update push save load backup backup-restic restore-restic prune-restic \
         check render configure health clean distclean
 
@@ -62,7 +78,15 @@ help: ## Show this help
 	@echo "Current: HERMES_VERSION=$(HERMES_VERSION)  image=$(IMAGE_TAG)"
 	@echo "Data dir: $(HERMES_DATA_DIR)"
 
-init: ## Initialize local settings and restore or bootstrap remote Hermes data when configured
+# Positional mode aliases, allowing `make init prod` / `make init compose`.
+prod compose:
+	@:
+
+init: ## Initialize local settings and restore/bootstrap Hermes (use `make init prod` for GHCR)
+	@if [ "$(INIT_MODE)" = prod ] && [ -z "$(HERMES_IMAGE_REF)" ]; then \
+		echo "!! Set HERMES_IMAGE_REF in .env to a published GHCR image before using prod mode." >&2; \
+		exit 1; \
+	fi
 	@./scripts/ensure-restic-deps.sh
 	@if [ -f .env ]; then \
 		echo "==> .env already exists; leaving it alone."; \
@@ -72,6 +96,11 @@ init: ## Initialize local settings and restore or bootstrap remote Hermes data w
 		echo "==> created .env from .env.example"; \
 	fi
 	@chmod 0600 .env
+	@mode_file=$$(mktemp .env.runtime.XXXXXX); \
+	awk -v mode="$(INIT_MODE)" 'BEGIN { written=0 } \
+		/^HERMES_RUNTIME=/ { if (!written) print "HERMES_RUNTIME=" mode; written=1; next } \
+		{ print } END { if (!written) print "HERMES_RUNTIME=" mode }' .env > "$$mode_file"; \
+	chmod 0600 "$$mode_file" && mv "$$mode_file" .env
 	@if [ -n "$${RESTIC_ENV_FILE:-}" ] && [ -f "$$RESTIC_ENV_FILE" ]; then \
 		RESTIC_CONFIG_FILE="$$RESTIC_ENV_FILE"; \
 	elif [ -f .env.restic ]; then \
@@ -134,12 +163,20 @@ init: ## Initialize local settings and restore or bootstrap remote Hermes data w
 		fi; \
 	else \
 		echo "==> Restic credentials not configured; local initialization is complete."; \
+		if [ "$(INIT_MODE)" = prod ]; then \
+			echo "==> starting the configured published image without Compose"; \
+			$(MAKE) up; \
+		fi; \
 	fi
 	@echo
 	@if [ -n "$${RESTIC_ENV_FILE:-}" ] || [ -f .env.restic ] || [ -f /root/hermes-backup.env ]; then \
 		echo "Next: inspect Hermes startup with make logs"; \
 	else \
-		echo "Next: edit .env (OPENAI_BASE_URL, OPENAI_API_KEY, HERMES_MODEL), then: make build && make up"; \
+		if [ "$(INIT_MODE)" = prod ]; then \
+			echo "Next: inspect direct-Docker startup with make logs"; \
+		else \
+			echo "Next: edit .env (OPENAI_BASE_URL, OPENAI_API_KEY, HERMES_MODEL), then: make build && make up"; \
+		fi; \
 	fi
 
 check: ## Validate the deployment config before starting
@@ -159,7 +196,9 @@ build: ## Build the image locally from the official base image
 		.
 
 up: ## Start the stack (build locally or pull HERMES_IMAGE_REF)
-	@if [ -n "$(HERMES_IMAGE_REF)" ]; then \
+	@if [ "$(HERMES_RUNTIME)" = prod ]; then \
+		source ./scripts/docker-hermes-runtime.sh && docker_hermes_start; \
+	elif [ -n "$(HERMES_IMAGE_REF)" ]; then \
 		$(COMPOSE) pull hermes && $(COMPOSE) up -d --no-build; \
 	else \
 		$(COMPOSE) up -d --build; \
@@ -169,33 +208,68 @@ up: ## Start the stack (build locally or pull HERMES_IMAGE_REF)
 	@echo "==> follow the startup log with: make logs"
 
 down: ## Stop and remove the containers (data is preserved)
-	$(COMPOSE) down
+	@if [ "$(HERMES_RUNTIME)" = prod ]; then \
+		source ./scripts/docker-hermes-runtime.sh && docker_hermes_stop; \
+	else \
+		$(COMPOSE) down; \
+	fi
 
 restart: ## Restart the gateway
-	$(COMPOSE) restart
+	@if [ "$(HERMES_RUNTIME)" = prod ]; then \
+		docker restart "$(COMPOSE_PROJECT_NAME)"; \
+	else \
+		$(COMPOSE) restart; \
+	fi
 
 logs: ## Follow container logs
-	$(COMPOSE) logs -f --tail=100
+	@if [ "$(HERMES_RUNTIME)" = prod ]; then \
+		docker logs -f --tail=100 "$(COMPOSE_PROJECT_NAME)"; \
+	else \
+		$(COMPOSE) logs -f --tail=100; \
+	fi
 
 ps: ## Show container status
-	$(COMPOSE) ps
+	@if [ "$(HERMES_RUNTIME)" = prod ]; then \
+		docker ps -a --filter "name=^/$(COMPOSE_PROJECT_NAME)$$"; \
+	else \
+		$(COMPOSE) ps; \
+	fi
 
 health: ## Query the /health endpoint from inside the container
-	$(COMPOSE) exec hermes sh -c \
-		'P=/opt/hermes/.venv/bin/python; [ -x "$$P" ] || P=python3; \
-		 "$$P" -c "import os,urllib.request; p=os.environ.get(\"API_SERVER_PORT\",\"8642\"); \
-		 print(urllib.request.urlopen(\"http://127.0.0.1:\"+p+\"/health\", timeout=5).read().decode())"'
+	@if [ "$(HERMES_RUNTIME)" = prod ]; then \
+		docker exec "$(COMPOSE_PROJECT_NAME)" sh -c \
+			'P=/opt/hermes/.venv/bin/python; [ -x "$$P" ] || P=python3; \
+			 "$$P" -c "import os,urllib.request; p=os.environ.get(\"API_SERVER_PORT\",\"8642\"); \
+			 print(urllib.request.urlopen(\"http://127.0.0.1:\"+p+\"/health\", timeout=5).read().decode())"'; \
+	else \
+		$(COMPOSE) exec hermes sh -c \
+			'P=/opt/hermes/.venv/bin/python; [ -x "$$P" ] || P=python3; \
+			 "$$P" -c "import os,urllib.request; p=os.environ.get(\"API_SERVER_PORT\",\"8642\"); \
+			 print(urllib.request.urlopen(\"http://127.0.0.1:\"+p+\"/health\", timeout=5).read().decode())"'; \
+	fi
 
 shell: ## Open a shell as the hermes runtime user (the docker exec shim does this)
-	$(COMPOSE) exec hermes bash -l
+	@if [ "$(HERMES_RUNTIME)" = prod ]; then \
+		docker exec -it "$(COMPOSE_PROJECT_NAME)" bash -l; \
+	else \
+		$(COMPOSE) exec hermes bash -l; \
+	fi
 
 shell-root: ## Open a root shell (debugging only)
-	$(COMPOSE) exec -u root -e HERMES_DOCKER_EXEC_AS_ROOT=1 hermes bash -l
+	@if [ "$(HERMES_RUNTIME)" = prod ]; then \
+		docker exec -u root -e HERMES_DOCKER_EXEC_AS_ROOT=1 -it "$(COMPOSE_PROJECT_NAME)" bash -l; \
+	else \
+		$(COMPOSE) exec -u root -e HERMES_DOCKER_EXEC_AS_ROOT=1 hermes bash -l; \
+	fi
 
 setup: ## Run the interactive first-run wizard (stops the gateway first)
 	@echo "==> stopping the gateway: two processes must never share $(HERMES_DATA_DIR)"
-	-$(COMPOSE) stop
-	$(COMPOSE) run --rm hermes setup
+	@if [ "$(HERMES_RUNTIME)" = prod ]; then \
+		source ./scripts/docker-hermes-runtime.sh && docker_hermes_stop && docker_hermes_cli_interactive setup; \
+	else \
+		$(COMPOSE) stop || true; \
+		$(COMPOSE) run --rm hermes setup; \
+	fi
 	@echo "==> setup finished. Restart with: make up"
 	@echo "   Tip: 'hermes setup --portal' persists a refresh token in the data dir."
 
@@ -246,14 +320,24 @@ backup-restic: ## Create an encrypted Hermes backup in the configured Restic rep
 	@if [ "$$(id -u)" -eq 0 ]; then \
 		./scripts/backup-restic.sh; \
 	else \
-		sudo env HERMES_DATA_DIR="$(HERMES_DATA_DIR)" HERMES_UID="$(HERMES_UID)" HERMES_GID="$(HERMES_GID)" RESTIC_ENV_FILE="$${RESTIC_ENV_FILE:-}" ./scripts/backup-restic.sh; \
+		sudo env HERMES_RUNTIME="$(HERMES_RUNTIME)" HERMES_IMAGE_REF="$(HERMES_IMAGE_REF)" COMPOSE_PROJECT_NAME="$(COMPOSE_PROJECT_NAME)" HERMES_DATA_DIR="$(HERMES_DATA_DIR)" HERMES_UID="$(HERMES_UID)" HERMES_GID="$(HERMES_GID)" RESTIC_ENV_FILE="$${RESTIC_ENV_FILE:-}" ./scripts/backup-restic.sh; \
 	fi
 
-restore-restic: build ## Restore Hermes from Restic, start it, install backup cron, then prune
+
+restore-restic: ## Restore Hermes from Restic, start it, install backup cron, then prune
+	@if [ "$(HERMES_RUNTIME)" = prod ]; then \
+		source ./scripts/docker-hermes-runtime.sh && docker_hermes_pull; \
+	elif [ -n "$(HERMES_IMAGE_REF)" ]; then \
+		echo "==> pulling configured published image $(HERMES_IMAGE_REF)"; \
+		$(COMPOSE) pull hermes; \
+	else \
+		echo "==> building local wrapper image"; \
+		$(MAKE) build; \
+	fi
 	@if [ "$$(id -u)" -eq 0 ]; then \
 		./scripts/restore-restic.sh; \
 	else \
-		sudo env HERMES_DATA_DIR="$(HERMES_DATA_DIR)" HERMES_UID="$(HERMES_UID)" HERMES_GID="$(HERMES_GID)" RESTIC_ENV_FILE="$${RESTIC_ENV_FILE:-}" ./scripts/restore-restic.sh; \
+		sudo env HERMES_RUNTIME="$(HERMES_RUNTIME)" HERMES_IMAGE_REF="$(HERMES_IMAGE_REF)" COMPOSE_PROJECT_NAME="$(COMPOSE_PROJECT_NAME)" HERMES_DATA_DIR="$(HERMES_DATA_DIR)" HERMES_UID="$(HERMES_UID)" HERMES_GID="$(HERMES_GID)" HERMES_BIND_ADDR="$(HERMES_BIND_ADDR)" API_SERVER_PORT="$(API_SERVER_PORT)" WEBAPP_PORT="$(WEBAPP_PORT)" HERMES_SHM_SIZE="$(HERMES_SHM_SIZE)" HERMES_MEM_LIMIT="$(HERMES_MEM_LIMIT)" HERMES_CPU_LIMIT="$(HERMES_CPU_LIMIT)" RESTIC_ENV_FILE="$${RESTIC_ENV_FILE:-}" ./scripts/restore-restic.sh; \
 	fi
 
 prune-restic: ## Apply the Hermes Restic retention policy
@@ -265,23 +349,41 @@ prune-restic: ## Apply the Hermes Restic retention policy
 
 render: ## Re-render /opt/data/config.yaml from the template (keeps a backup)
 	@echo "==> forcing a re-render; the existing config.yaml is backed up inside the data dir"
-	HERMES_FORCE_RENDER_CONFIG=1 $(COMPOSE) up -d --force-recreate hermes
+	@if [ "$(HERMES_RUNTIME)" = prod ]; then \
+		HERMES_FORCE_RENDER_CONFIG=1 $(MAKE) up; \
+	else \
+		HERMES_FORCE_RENDER_CONFIG=1 $(COMPOSE) up -d --force-recreate hermes; \
+	fi
 	@echo "==> check: make logs"
 
 configure: ## Apply current .env model settings and provider key to Hermes
 	@echo "==> applying .env settings; config.yaml and data/.env are backed up before replacement"
-	HERMES_FORCE_RENDER_CONFIG=1 HERMES_INJECT_PROVIDER_KEY_FORCE=1 $(COMPOSE) up -d --build --force-recreate hermes
+	@if [ "$(HERMES_RUNTIME)" = prod ]; then \
+		HERMES_FORCE_RENDER_CONFIG=1 HERMES_INJECT_PROVIDER_KEY_FORCE=1 $(MAKE) up; \
+	else \
+		HERMES_FORCE_RENDER_CONFIG=1 HERMES_INJECT_PROVIDER_KEY_FORCE=1 $(COMPOSE) up -d --build --force-recreate hermes; \
+	fi
 	@echo "==> check: make logs"
 
 clean: ## Stop the stack and remove the built images (data is preserved)
-	-$(COMPOSE) down --remove-orphans
-	-docker rmi $(HERMES_IMAGE):$(HERMES_VERSION) $(HERMES_IMAGE):local 2>/dev/null || true
+	@if [ "$(HERMES_RUNTIME)" = prod ]; then \
+		source ./scripts/docker-hermes-runtime.sh && docker_hermes_stop; \
+		docker rmi "$(HERMES_IMAGE_REF)" 2>/dev/null || true; \
+	else \
+		$(COMPOSE) down --remove-orphans || true; \
+		docker rmi $(HERMES_IMAGE):$(HERMES_VERSION) $(HERMES_IMAGE):local 2>/dev/null || true; \
+	fi
 	@echo "==> images removed; $(HERMES_DATA_DIR) untouched"
 
 distclean: ## DESTRUCTIVE: remove containers, images, data and backups
 	@echo "This deletes $(HERMES_DATA_DIR) (sessions, memories, skills, config) and $(BACKUP_DIR)."
 	@read -p "Type 'yes' to continue: " ans && [ "$$ans" = "yes" ] || { echo "aborted."; exit 1; }
-	-$(COMPOSE) down --remove-orphans --volumes
-	-docker rmi $(HERMES_IMAGE):$(HERMES_VERSION) $(HERMES_IMAGE):local 2>/dev/null || true
+	@if [ "$(HERMES_RUNTIME)" = prod ]; then \
+		source ./scripts/docker-hermes-runtime.sh && docker_hermes_stop; \
+		docker rmi "$(HERMES_IMAGE_REF)" 2>/dev/null || true; \
+	else \
+		$(COMPOSE) down --remove-orphans --volumes || true; \
+		docker rmi $(HERMES_IMAGE):$(HERMES_VERSION) $(HERMES_IMAGE):local 2>/dev/null || true; \
+	fi
 	rm -rf "$(HERMES_DATA_DIR)" "$(BACKUP_DIR)" dist
 	@echo "==> removed."

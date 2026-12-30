@@ -32,8 +32,12 @@ if ! flock -n 9; then
 fi
 
 cleanup() {
-    docker compose -f "$PROJECT_ROOT/docker-compose.yml" exec -T hermes \
-        rm -f "$CONTAINER_ARCHIVE" >/dev/null 2>&1 || true
+    if [[ ${HERMES_RUNTIME:-compose} == prod ]]; then
+        docker_hermes_exec rm -f "$CONTAINER_ARCHIVE" >/dev/null 2>&1 || true
+    else
+        docker compose -f "$PROJECT_ROOT/docker-compose.yml" exec -T hermes \
+            rm -f "$CONTAINER_ARCHIVE" >/dev/null 2>&1 || true
+    fi
     rm -f "$HOST_ARCHIVE" "$HOST_CRON_STATE"
 }
 trap cleanup EXIT
@@ -42,6 +46,11 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 compose=(docker compose -f "$PROJECT_ROOT/docker-compose.yml" --project-directory "$PROJECT_ROOT")
+if [[ ${HERMES_RUNTIME:-compose} == prod ]]; then
+    # shellcheck source=scripts/docker-hermes-runtime.sh
+    source "$SCRIPT_DIR/docker-hermes-runtime.sh"
+    docker_hermes_runtime_init
+fi
 capture_enabled_cron_ids() {
     python3 - "$HOST_DATA_DIR/cron/jobs.json" <<'PY'
 import json
@@ -70,8 +79,13 @@ PY
 }
 
 enabled_before=$(capture_enabled_cron_ids)
-"${compose[@]}" exec -T hermes hermes backup --routines-paused -o "$CONTAINER_ARCHIVE"
-"${compose[@]}" cp "hermes:$CONTAINER_ARCHIVE" "$HOST_ARCHIVE"
+if [[ ${HERMES_RUNTIME:-compose} == prod ]]; then
+    docker_hermes_exec hermes backup --routines-paused -o "$CONTAINER_ARCHIVE"
+    docker cp "$DOCKER_HERMES_NAME:$CONTAINER_ARCHIVE" "$HOST_ARCHIVE"
+else
+    "${compose[@]}" exec -T hermes hermes backup --routines-paused -o "$CONTAINER_ARCHIVE"
+    "${compose[@]}" cp "hermes:$CONTAINER_ARCHIVE" "$HOST_ARCHIVE"
+fi
 chmod 0600 "$HOST_ARCHIVE"
 enabled_after=$(capture_enabled_cron_ids)
 if [[ $enabled_before != "$enabled_after" ]]; then

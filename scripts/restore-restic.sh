@@ -103,31 +103,38 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
 PY
 
 compose=(docker compose -f "$PROJECT_ROOT/docker-compose.yml" --project-directory "$PROJECT_ROOT")
-container_ids=$("${compose[@]}" ps -q hermes) || {
-    echo "Could not inspect the Hermes Compose service; refusing to import while it may be running." >&2
-    exit 1
-}
-while IFS= read -r container_id; do
-    [[ -n "$container_id" ]] || continue
-    state=$(docker inspect --format '{{.State.Status}}' "$container_id") || {
-        echo "Could not inspect Hermes container $container_id; refusing to import." >&2
+if [[ ${HERMES_RUNTIME:-compose} == prod ]]; then
+    # shellcheck source=scripts/docker-hermes-runtime.sh
+    source "$SCRIPT_DIR/docker-hermes-runtime.sh"
+    docker_hermes_runtime_init
+    docker_hermes_stop
+else
+    container_ids=$("${compose[@]}" ps -q hermes) || {
+        echo "Could not inspect the Hermes Compose service; refusing to import while it may be running." >&2
         exit 1
     }
-    if [[ $state == running || $state == restarting || $state == paused ]]; then
-        if ! "${compose[@]}" stop hermes; then
-            echo "Could not stop the Hermes gateway; refusing to import into its data directory." >&2
-            exit 1
-        fi
+    while IFS= read -r container_id; do
+        [[ -n "$container_id" ]] || continue
         state=$(docker inspect --format '{{.State.Status}}' "$container_id") || {
-            echo "Could not verify Hermes stopped; refusing to import." >&2
+            echo "Could not inspect Hermes container $container_id; refusing to import." >&2
             exit 1
         }
-    fi
-    if [[ $state != exited && $state != dead && $state != created ]]; then
-        echo "Hermes container is still active (state: $state); refusing to import." >&2
-        exit 1
-    fi
-done <<< "$container_ids"
+        if [[ $state == running || $state == restarting || $state == paused ]]; then
+            if ! "${compose[@]}" stop hermes; then
+                echo "Could not stop the Hermes gateway; refusing to import into its data directory." >&2
+                exit 1
+            fi
+            state=$(docker inspect --format '{{.State.Status}}' "$container_id") || {
+                echo "Could not verify Hermes stopped; refusing to import." >&2
+                exit 1
+            }
+        fi
+        if [[ $state != exited && $state != dead && $state != created ]]; then
+            echo "Hermes container is still active (state: $state); refusing to import." >&2
+            exit 1
+        fi
+    done <<< "$container_ids"
+fi
 
 stop_oneoff() {
     local name=$1 state
@@ -151,10 +158,18 @@ run_hermes() {
     local container_name status=0
     container_name="hermes-restore-$$_${RANDOM}"
     ONE_OFF_CONTAINER_NAME=$container_name
-    timeout --foreground 30m "${compose[@]}" run -T --name "$container_name" --no-deps \
-        -v "$STAGING_DIR:/restic-restore:ro" \
-        -e HERMES_HOME=/opt/data \
-        --entrypoint hermes hermes "$@" || status=$?
+    if [[ ${HERMES_RUNTIME:-compose} == prod ]]; then
+        timeout --foreground 30m bash -c '
+            source "$1"
+            shift
+            docker_hermes_cli_run "$@"
+        ' _ "$SCRIPT_DIR/docker-hermes-runtime.sh" "$container_name" "$STAGING_DIR:/restic-restore:ro" "$@" || status=$?
+    else
+        timeout --foreground 30m "${compose[@]}" run -T --name "$container_name" --no-deps \
+            -v "$STAGING_DIR:/restic-restore:ro" \
+            -e HERMES_HOME=/opt/data \
+            --entrypoint hermes hermes "$@" || status=$?
+    fi
     if ! stop_oneoff "$container_name"; then
         return 125
     fi
@@ -312,8 +327,13 @@ fi
 rm -f "$CRON_ACTION_LOG"
 CRON_ACTION_LOG=''
 
-"${compose[@]}" up -d hermes
-container_id=$("${compose[@]}" ps -q hermes)
+if [[ ${HERMES_RUNTIME:-compose} == prod ]]; then
+    docker_hermes_start
+    container_id=$DOCKER_HERMES_NAME
+else
+    "${compose[@]}" up -d hermes
+    container_id=$("${compose[@]}" ps -q hermes)
+fi
 [[ -n "$container_id" ]] || { echo "Hermes container did not start." >&2; exit 1; }
 
 healthy=0
@@ -328,10 +348,15 @@ for _ in $(seq 1 120); do
     fi
     sleep 2
 done
-[[ $healthy -eq 1 ]] || { echo "Hermes did not become healthy; inspect docker compose logs." >&2; exit 1; }
+[[ $healthy -eq 1 ]] || { echo "Hermes did not become healthy; inspect the container logs." >&2; exit 1; }
 
-"${compose[@]}" exec -T hermes hermes cron list --all
-"${compose[@]}" exec -T hermes hermes sessions list
+if [[ ${HERMES_RUNTIME:-compose} == prod ]]; then
+    docker exec "$container_id" hermes cron list --all
+    docker exec "$container_id" hermes sessions list
+else
+    "${compose[@]}" exec -T hermes hermes cron list --all
+    "${compose[@]}" exec -T hermes hermes sessions list
+fi
 
 project_commit=$(git -C "$PROJECT_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)
 hermes_version=${HERMES_VERSION:-unknown}

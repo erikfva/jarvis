@@ -67,7 +67,7 @@ if [[ $repository_exists -eq 1 ]]; then
     fi
 fi
 
-echo "No prior Hermes repository data exists; starting a new Compose instance."
+echo "No prior Hermes repository data exists; starting a new Hermes instance."
 "$make_path" -C "$PROJECT_ROOT" up
 
 ready=0
@@ -79,7 +79,7 @@ for _ in $(seq 1 60); do
     sleep 2
 done
 if [[ $ready -ne 1 ]]; then
-    echo "Hermes did not become ready; no initial snapshot was uploaded. Inspect Compose logs." >&2
+    echo "Hermes did not become ready; no initial snapshot was uploaded. Inspect 'make logs'." >&2
     exit 1
 fi
 

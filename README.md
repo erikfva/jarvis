@@ -25,9 +25,9 @@ jarvis/hermes-docker/
 
 ## Requirements
 
-The deployment requires Docker Engine with the `docker compose` plugin and
-`make`. Install Make with your package manager (`apt-get install make`,
-`dnf install make`, `brew install make`).
+The deployment requires Docker Engine and `make`. Compose mode also requires
+the `docker compose` plugin. Install Make with your package manager
+(`apt-get install make`, `dnf install make`, `brew install make`).
 
 Restic-backed remote backups require Restic **0.14.0 or newer** and a cron
 daemon. Repository format v2, used by this setup, cannot be opened by older
@@ -74,6 +74,21 @@ make up            # builds and starts
 make logs          # follow the startup
 make down          # stop
 ```
+
+To run the published GitHub Container Registry image directly with Docker,
+set `HERMES_IMAGE_REF` in `.env` and use the `prod` mode:
+
+```bash
+docker login ghcr.io
+# In .env, set for example:
+# HERMES_IMAGE_REF=ghcr.io/erikfva/jarvis:latest
+make init prod
+```
+
+`make init prod` saves `HERMES_RUNTIME=prod` in `.env`, pulls and runs the
+image without Compose, and preserves the configured Restic restore and backup
+flow. The mode also applies to `make up`, `down`, `logs`, `shell`, and Restic
+operations. Use `make init compose` to switch back to Compose mode.
 
 Then:
 
@@ -327,12 +342,18 @@ HERMES_IMAGE_TAG=v1.0.2
 HERMES_IMAGE_REF=
 ```
 
-Then run `docker compose pull && docker compose up -d`. For an immutable
-digest, record the digest reported by the workflow and set:
+Then run `make up`; it pulls the selected image reference and skips the local
+build. If Restic is configured, `make init` also uses this reference for both
+the first start and an existing-snapshot restore. For an immutable digest,
+record the digest reported by the workflow and set:
 
 ```bash
 HERMES_IMAGE_REF=ghcr.io/yourname/jarvis@sha256:<digest>
 ```
+
+For standalone prod mode, set `HERMES_IMAGE_REF` to the desired GHCR tag or
+digest and run `make init prod`. The image must be accessible to Docker (log in
+to GHCR first if the package is private).
 
 The upstream `HERMES_VERSION` remains independent of all wrapper tag settings
 and is used only for rebuilding the wrapper locally.
