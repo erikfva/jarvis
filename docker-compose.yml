@@ -10,15 +10,14 @@
 
 services:
   hermes:
-    # Built locally from the official base image. `image:` names the result so
-    # `make push` can publish it and `image:` alone still runs if the registry
-    # copy is what you deployed.
+    # HERMES_VERSION selects the upstream base; HERMES_IMAGE_TAG selects the
+    # wrapper image tag. Use HERMES_IMAGE_REF to select a full reference/digest.
     build:
       context: .
       dockerfile: Dockerfile
       args:
         HERMES_VERSION: ${HERMES_VERSION}
-    image: ${HERMES_IMAGE:-hermes-agent}:${HERMES_VERSION:-v1.0.2}
+    image: ${HERMES_IMAGE_REF:-${HERMES_IMAGE:-hermes-agent}:${HERMES_IMAGE_TAG:-local}}
 
     container_name: ${COMPOSE_PROJECT_NAME:-hermes}
 

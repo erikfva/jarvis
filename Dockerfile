@@ -15,11 +15,19 @@ ARG HERMES_VERSION=v1.0.2
 FROM nousresearch/hermes-agent:${HERMES_VERSION}
 
 ARG HERMES_VERSION
+ARG OCI_SOURCE
+ARG OCI_REVISION
+ARG OCI_VERSION
+ARG OCI_UPSTREAM_VERSION=${HERMES_VERSION}
 
 LABEL org.opencontainers.image.title="hermes-agent-deploy" \
       org.opencontainers.image.description="Deployment wrapper for Nous Research Hermes Agent (config templating + boot hook)" \
-      org.opencontainers.image.version="${HERMES_VERSION}" \
-      org.opencontainers.image.base.name="docker.io/nousresearch/hermes-agent:${HERMES_VERSION}"
+      org.opencontainers.image.version="${OCI_VERSION:-manual}" \
+      org.opencontainers.image.source="${OCI_SOURCE}" \
+      org.opencontainers.image.revision="${OCI_REVISION}" \
+      org.opencontainers.image.base.name="docker.io/nousresearch/hermes-agent:${HERMES_VERSION}" \
+      org.opencontainers.image.base.version="${OCI_UPSTREAM_VERSION}" \
+      org.hermes-agent.upstream-version="${OCI_UPSTREAM_VERSION}"
 
 # -----------------------------------------------------------------------------
 # DO NOT add `ENTRYPOINT`, `USER`, or `init: true` (in Compose).

@@ -31,6 +31,8 @@ PROJECT_NAME ?= $(COMPOSE_PROJECT_NAME)
 # Defaults so the Makefile still works before `make init` has run.
 HERMES_VERSION ?= v1.0.2
 HERMES_IMAGE ?= hermes-agent
+# Wrapper release tag. Keep this separate from the upstream HERMES_VERSION.
+HERMES_IMAGE_TAG ?= manual-$(HERMES_VERSION)
 HERMES_DATA_DIR ?= ./data
 PLATFORMS ?= linux/amd64,linux/arm64
 API_SERVER_PORT ?= 8642
@@ -40,7 +42,7 @@ WEBAPP_PORT ?= 9120
 # means Docker Hub; REGISTRY=ghcr.io/user means GHCR.
 IMAGE_OWNER := $(if $(REGISTRY),$(REGISTRY)/,$(if $(REGISTRY_NAMESPACE),$(REGISTRY_NAMESPACE)/,))
 IMAGE_REF := $(IMAGE_OWNER)$(HERMES_IMAGE)
-IMAGE_TAG := $(IMAGE_REF):$(HERMES_VERSION)
+IMAGE_TAG := $(IMAGE_REF):$(HERMES_IMAGE_TAG)
 
 BACKUP_DIR ?= ./backups
 DATE := $(shell date -u +%Y%m%dT%H%M%SZ)
@@ -151,12 +153,17 @@ check: ## Validate the deployment config before starting
 build: ## Build the image locally from the official base image
 	docker build \
 		--build-arg HERMES_VERSION=$(HERMES_VERSION) \
+		-t $(HERMES_IMAGE):$(HERMES_IMAGE_TAG) \
 		-t $(HERMES_IMAGE):$(HERMES_VERSION) \
 		-t $(HERMES_IMAGE):local \
 		.
 
-up: ## Start the stack (builds if the image is missing)
-	$(COMPOSE) up -d --build
+up: ## Start the stack (build locally or pull HERMES_IMAGE_REF)
+	@if [ -n "$(HERMES_IMAGE_REF)" ]; then \
+		$(COMPOSE) pull hermes && $(COMPOSE) up -d --no-build; \
+	else \
+		$(COMPOSE) up -d --build; \
+	fi
 	@echo "==> started. API:    http://127.0.0.1:$(API_SERVER_PORT)/health"
 	@echo "==>          Webapp: http://127.0.0.1:$(WEBAPP_PORT)"
 	@echo "==> follow the startup log with: make logs"
@@ -198,23 +205,25 @@ versions: ## List available Hermes release tags on Docker Hub
 update: ## Pull the newest base image, rebuild, back up data, restart
 	@bash ./update.sh
 
-push: ## Build and push a multi-arch image (amd64+arm64) to $(IMAGE_REF)
+push: ## Manual multi-arch publish (use only outside CI-managed release tags)
 	@test -n "$(IMAGE_OWNER)" || { \
 		echo "!! Set REGISTRY or REGISTRY_NAMESPACE in .env first."; \
 		echo "   Docker Hub: REGISTRY_NAMESPACE=youruser"; \
 		echo "   GHCR:       REGISTRY=ghcr.io/youruser"; \
 		exit 1; }
+	@case "$(HERMES_IMAGE_TAG)" in v[0-9]*.[0-9]*.[0-9]*) \
+		echo "!! Refusing CI-managed release tag $(HERMES_IMAGE_TAG)."; \
+		echo "   Set HERMES_IMAGE_TAG=manual-<name> for manual publication."; exit 1;; esac
 	docker buildx inspect hermes-builder >/dev/null 2>&1 || \
 		docker buildx create --name hermes-builder --use
 	docker buildx build \
 		--builder hermes-builder \
 		--platform $(PLATFORMS) \
 		--build-arg HERMES_VERSION=$(HERMES_VERSION) \
-		-t $(IMAGE_REF):$(HERMES_VERSION) \
-		-t $(IMAGE_REF):latest \
+		-t $(IMAGE_REF):$(HERMES_IMAGE_TAG) \
 		--push \
 		.
-	@echo "==> pushed $(IMAGE_REF):$(HERMES_VERSION) and :latest"
+	@echo "==> manually pushed $(IMAGE_REF):$(HERMES_IMAGE_TAG)"
 
 save: ## Export the image to dist/ for scp-based transfer (no registry needed)
 	@mkdir -p dist
