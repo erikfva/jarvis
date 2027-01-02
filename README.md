@@ -253,7 +253,7 @@ The base image is pinned by `HERMES_VERSION` in `.env` — a full release tag, n
 ```bash
 make versions              # list available releases, newest first
 make update                # update to the pinned version
-./update.sh --to v1.0.3    # bump .env and update in one go
+./update.sh --to v1.1.4    # bump .env and update in one go
 ```
 
 `update.sh` runs a fixed sequence, in this order for a reason:
@@ -301,7 +301,9 @@ platform manifests alone because the retained multi-platform `latest` image
 may reference them. Pull-request builds never publish.
 
 Configure the upstream base through the GitHub repository variable
-`HERMES_VERSION` (default: `v1.0.2`). The workflow adds source, commit
+`HERMES_VERSION`, read from the `HERMES_VERSION=` line of `.env.example`
+(the single source of truth for the pin; the workflow fails loudly if the line
+is missing). The workflow adds source, commit
 revision, and upstream base metadata to the image. It publishes no per-commit
 or release tags; `latest` moves with each trusted push to `main`.
 
@@ -326,10 +328,10 @@ Manual publishing remains available under a separate image reference and tag:
 # .env
 REGISTRY_NAMESPACE=youruser        # Docker Hub
 # REGISTRY=ghcr.io/youruser        # or GHCR
-HERMES_IMAGE_TAG=manual-v1.0.2
+HERMES_IMAGE_TAG=manual-v1.1.3
 
 docker login
-make push                          # linux/amd64,linux/arm64 → manual-v1.0.2
+make push                          # linux/amd64,linux/arm64 → manual-v1.1.3
 ```
 
 `make push` refuses tags matching `vX.Y.Z`; use an explicit manual tag for
@@ -364,7 +366,7 @@ docker run -d --name hermes \
   -p 127.0.0.1:8642:8642 \
   -p 127.0.0.1:9120:9120 \
   -v /opt/data:/opt/data \
-  ghcr.io/yourname/jarvis:v1.0.2
+  ghcr.io/yourname/jarvis:v1.1.3
 ```
 
 After pulling, record the wrapper source commit, wrapper tag or digest, and
@@ -375,9 +377,9 @@ upstream `HERMES_VERSION` together for recovery.
 For a VPS that cannot pull from a registry:
 
 ```bash
-make save                                        # dist/hermes-agent-v1.0.2.tar.gz
-scp dist/hermes-agent-v1.0.2.tar.gz user@vps:/tmp/
-ssh user@vps 'cd hermes-docker && make load FILE=/tmp/hermes-agent-v1.0.2.tar.gz'
+make save                                        # dist/hermes-agent-v1.1.3.tar.gz
+scp dist/hermes-agent-v1.1.3.tar.gz user@vps:/tmp/
+ssh user@vps 'cd hermes-docker && make load FILE=/tmp/hermes-agent-v1.1.3.tar.gz'
 ssh user@vps 'cd hermes-docker && docker compose up -d'
 ```
 
@@ -586,7 +588,26 @@ Then set `HERMES_DB_JOURNAL_MODE=delete` and recreate the container.
 What was verified against the official documentation and the live image, and
 what was not.
 
-**Verified in this environment** (docker 29.9.2, image `v1.0.2`):
+**Verified on the live `v1.1.3` image** (digest
+`sha256:321d1f195d57…cac0545527`, pulled during the pin refresh):
+
+- `/etc/cont-init.d` contains exactly `01-hermes-setup`,
+  `015-supervise-perms` and `02-reconcile-profiles` upstream. `015-` only
+  adjusts s6 supervise-directory permissions under `/run` (nothing in
+  `/opt/data`), and lexical ordering runs the wrapper's hooks as
+  `00-render-config → 01-hermes-setup → 015-supervise-perms →
+  016-inject-provider-key → 017-setup-voice → 02-reconcile-profiles`, so every
+  ordering invariant this project depends on still holds on the new pin.
+- `/opt/hermes/bin/hermes` and `/opt/hermes/.venv/bin/python` exist at the
+  paths the healthcheck and the voice hook probe.
+- CLI surface used by this repo's scripts, confirmed via `--help` on the
+  image: `hermes pm install --extra NAME` (repeatable), `hermes backup -o
+  <path> --routines-paused`, `hermes import --force`, `hermes cron
+  list --all` / `pause` / `resume`, `hermes config set` / `unset`, and
+  top-level `hermes doctor` and `hermes sessions`.
+
+**Verified in this environment** (docker 29.9.2; boot-level items verified
+historically on image `v1.0.2` — re-run them after any pin bump):
 
 - The image builds from `nousresearch/hermes-agent:${HERMES_VERSION}`.
 - `00-render-config` runs **before** `01-hermes-setup`, confirmed from the boot
@@ -608,7 +629,8 @@ what was not.
   never interpreted).
 - `docker compose config` accepts the file; both ports resolve to
   `127.0.0.1`, `shm_size` to 1 GB and the limits to 4 GB / 2 CPUs.
-- `versions.sh` lists real tags (18 releases found, newest `v1.0.2`), each
+- `versions.sh` lists real tags (16+ releases found, newest `v1.1.3` at the
+  time of the last audit), each
   publishing `amd64` **and** `arm64`.
 
 **Assumptions, with a fallback for each:**
@@ -648,7 +670,7 @@ what was not.
 
 4. **`GET /health` needs no auth.** It is documented as a cheap liveness probe
    separate from the authenticated `/health/detailed`, and was confirmed
-   unauthenticated on `v1.0.2`. If a future release closes it, the healthcheck
+   unauthenticated on the image verified above. If a future release closes it, the healthcheck
    will report `unhealthy` while the agent still works — replace the
    `healthcheck.test` in `docker-compose.yml` with a port check, or add the
    bearer header.

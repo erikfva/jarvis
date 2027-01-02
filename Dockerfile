@@ -4,14 +4,16 @@
 # Built on the OFFICIAL image. Nothing is reimplemented here: we only add a
 # boot hook and a config template.
 #
-#   docker build --build-arg HERMES_VERSION=v1.0.2 -t hermes-agent:v1.0.2 .
+#   docker build --build-arg HERMES_VERSION=v1.1.3 -t hermes-agent:v1.1.3 .
 #
 # ENTRYPOINT and USER are deliberately NOT set. See the note below.
 # =============================================================================
 
 # Pin an exact release tag. Bumping HERMES_VERSION in .env and rebuilding is the
 # whole upgrade path. Tags: https://hub.docker.com/r/nousresearch/hermes-agent/tags
-ARG HERMES_VERSION=v1.0.2
+# The default below is only a last-resort fallback: .env.example is the single
+# source of truth for the pin, and the Makefile/CI read it from there.
+ARG HERMES_VERSION=v1.1.3
 FROM nousresearch/hermes-agent:${HERMES_VERSION}
 
 ARG HERMES_VERSION

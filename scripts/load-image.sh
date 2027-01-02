@@ -7,7 +7,7 @@
 #
 #   on your machine:   make save                        # -> dist/hermes-agent-<ver>.tar.gz
 #                      scp dist/hermes-agent-*.tar.gz user@vps:/tmp/
-#   on the VPS:        ./scripts/load-image.sh /tmp/hermes-agent-v1.0.2.tar.gz
+#   on the VPS:        ./scripts/load-image.sh /tmp/hermes-agent-v1.1.3.tar.gz
 #
 # Accepts a plain .tar or a .tar.gz/.tgz and retags the image to the local tag
 # docker-compose.yml expects, so `docker compose up -d` works straight after.
@@ -43,7 +43,7 @@ if [ -f .env ]; then
     HERMES_IMAGE="${HERMES_IMAGE:-hermes-agent}"
 fi
 
-# Fall back to the version in the filename: hermes-agent-v1.0.2.tar.gz
+# Fall back to the version in the filename: hermes-agent-v1.1.3.tar.gz
 if [ -z "$HERMES_VERSION" ]; then
     HERMES_VERSION="$(basename "$ARCHIVE" | sed -nE 's/.*-(v[0-9]+\.[0-9]+\.[0-9]+).*/\1/p')"
 fi
@@ -67,7 +67,7 @@ if ! LOAD_OUT="$(
 fi
 printf '%s\n' "$LOAD_OUT"
 
-# "Loaded image: hermes-agent:v1.0.2" or "Loaded image ID: sha256:..."
+# "Loaded image: hermes-agent:v1.1.3" or "Loaded image ID: sha256:..."
 SRC_IMAGE="$(printf '%s\n' "$LOAD_OUT" |
     sed -nE 's/^Loaded image: (.+)$/\1/p' | tail -1)"
 

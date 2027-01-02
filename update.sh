@@ -17,7 +17,7 @@
 #
 # Usage:
 #   ./update.sh                # update to the HERMES_VERSION pinned in .env
-#   ./update.sh --to v1.0.3    # bump HERMES_VERSION in .env, then update
+#   ./update.sh --to v1.1.3    # bump HERMES_VERSION in .env, then update
 #   ./update.sh --no-backup    # skip step 3
 #   ./update.sh --dry-run      # show what would happen
 # =============================================================================
@@ -74,7 +74,11 @@ set +a
 
 COMPOSE="${COMPOSE:-docker compose}"
 HERMES_IMAGE="${HERMES_IMAGE:-hermes-agent}"
-HERMES_VERSION="${HERMES_VERSION:-v1.0.2}"
+# The upstream pin is single-sourced from .env.example (the same line the
+# Makefile and CI read); the literal below is only the fallback when both
+# .env and .env.example are missing.
+HERMES_VERSION="${HERMES_VERSION:-$(sed -n 's/^HERMES_VERSION=//p' .env.example 2>/dev/null | head -n 1)}"
+HERMES_VERSION="${HERMES_VERSION:-v1.1.3}"
 HERMES_DATA_DIR="${HERMES_DATA_DIR:-./data}"
 BACKUP_DIR="${BACKUP_DIR:-./backups}"
 

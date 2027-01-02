@@ -44,8 +44,10 @@ export HERMES_RUNTIME
 COMPOSE ?= docker compose
 PROJECT_NAME ?= $(COMPOSE_PROJECT_NAME)
 
-# Defaults so the Makefile still works before `make init` has run.
-HERMES_VERSION ?= v1.0.2
+# Defaults so the Makefile still works before `make init` has run. The upstream
+# pin is single-sourced from .env.example (the same line CI reads); the literal
+# below is only the fallback when that file is missing.
+HERMES_VERSION ?= $(shell v=$$(sed -n 's/^HERMES_VERSION=//p' .env.example 2>/dev/null | head -n 1); printf '%s' "$${v:-v1.1.3}")
 HERMES_IMAGE ?= hermes-agent
 # Wrapper release tag. Keep this separate from the upstream HERMES_VERSION.
 HERMES_IMAGE_TAG ?= manual-$(HERMES_VERSION)
@@ -307,7 +309,7 @@ save: ## Export the image to dist/ for scp-based transfer (no registry needed)
 	@echo "    transfer:  scp dist/hermes-agent-$(HERMES_VERSION).tar.gz user@vps:/tmp/"
 	@echo "    on the VPS: bash ./scripts/load-image.sh /tmp/hermes-agent-$(HERMES_VERSION).tar.gz"
 
-load: ## Load an image tarball: make load FILE=dist/hermes-agent-v1.0.2.tar.gz
+load: ## Load an image tarball: make load FILE=dist/hermes-agent-v1.1.3.tar.gz
 	@test -n "$(FILE)" || { echo "!! usage: make load FILE=dist/hermes-agent-$(HERMES_VERSION).tar.gz"; exit 1; }
 	@bash ./scripts/load-image.sh "$(FILE)"
 

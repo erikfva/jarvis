@@ -21,11 +21,23 @@ jobs:
     permissions:
       contents: read
       packages: write
-    env:
-      HERMES_VERSION: ${{ vars.HERMES_VERSION || 'v1.0.2' }}
     steps:
       - name: Check out trusted commit
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      # Single source of truth for the upstream pin: .env.example. Reading a
+      # repository variable instead is exactly how the pin drifted before.
+      - name: Read pinned Hermes version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^HERMES_VERSION=//p' .env.example | head -n 1 | tr -d '[:space:]')"
+          if [ -z "$version" ]; then
+            echo "No HERMES_VERSION found in .env.example" >&2
+            exit 1
+          fi
+          echo "Pinned upstream Hermes version: ${version}"
+          echo "HERMES_VERSION=${version}" >> "$GITHUB_ENV"
 
       - name: Derive image metadata
         id: image

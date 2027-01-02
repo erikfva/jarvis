@@ -140,7 +140,7 @@ for name, t in ordered:
     note = ""
     if current and name == current:
         note = "<-- pinned in .env"
-    elif not current and name in ("v1.0.2", "v1.0.1"):
+    elif not current and name in ("v1.1.3", "v1.1.2"):
         note = "current stable line"
     print(f"{name:<14} {t['updated']:<12} {archs:<18} {note}")
 
